@@ -6,9 +6,12 @@ import {
   type ColumnType,
   DEFAULT_CATEGORIES,
   DEFAULT_COLUMNS,
+  PROMPT_PROFILES,
+  type PromptProfileId,
 } from "../schema.js";
 import {
-  listAllModelChoices,
+  listRefineModelChoices,
+  listVisionModelChoices,
   type ModelChoice,
   type UserSettings,
 } from "../settings.js";
@@ -20,15 +23,18 @@ interface SettingsScreenProps {
   onSave: (next: UserSettings) => void;
 }
 
-type SettingsTab = "general" | "categories" | "columns";
+type SettingsTab = "general" | "categories" | "columns" | "prompts";
 const TABS: ReadonlyArray<{ id: SettingsTab; num: string; label: string }> = [
-  { id: "general", num: "1", label: "General & Model" },
+  { id: "general", num: "1", label: "General & Models" },
   { id: "categories", num: "2", label: "Categories" },
-  { id: "columns", num: "3", label: "Columns & Prompt" },
+  { id: "columns", num: "3", label: "Columns" },
+  { id: "prompts", num: "4", label: "Prompts" },
 ];
 
 const GENERAL_FIELDS = [
-  { key: "model", label: "Model (←/→ or Ctrl+L)" },
+  { key: "model", label: "Pass 1 Vision (←/→)" },
+  { key: "enableRefine", label: "Auto Refine/Enrich" },
+  { key: "refineModel", label: "Pass 2 Model (←/→)" },
   { key: "port", label: "Server Port" },
   { key: "serverBin", label: "llama-server Binary" },
   { key: "outputCsv", label: "Output CSV" },
@@ -47,22 +53,28 @@ export function SettingsScreen({
   onCancel,
   onSave,
 }: SettingsScreenProps) {
-  const choices: ModelChoice[] = useMemo(() => listAllModelChoices(), []);
+  const visionChoices: ModelChoice[] = useMemo(
+    () => listVisionModelChoices(),
+    [],
+  );
+  const refineChoices: ModelChoice[] = useMemo(
+    () => listRefineModelChoices(),
+    [],
+  );
 
   const [tab, setTab] = useState<SettingsTab>("general");
 
   // General state
   const [model, setModel] = useState(settings.model);
+  const [enableRefine, setEnableRefine] = useState(settings.enableRefine);
+  const [refineModel, setRefineModel] = useState(settings.refineModel);
   const [port, setPort] = useState(String(settings.port));
   const [serverBin, setServerBin] = useState(settings.serverBin);
   const [outputCsv, setOutputCsv] = useState(settings.outputCsv);
   const [useCache, setUseCache] = useState(settings.useCache);
   const [generalIdx, setGeneralIdx] = useState(0);
-  const [pickingModel, setPickingModel] = useState(false);
-  const [modelPickerIdx, setModelPickerIdx] = useState(() => {
-    const idx = choices.findIndex((c) => c.id === settings.model);
-    return idx >= 0 ? idx : 0;
-  });
+  const [pickingFor, setPickingFor] = useState<null | "vision" | "refine">(null);
+  const [modelPickerIdx, setModelPickerIdx] = useState(0);
 
   // Categories state
   const [categories, setCategories] = useState<string[]>([
@@ -79,22 +91,35 @@ export function SettingsScreen({
   const [colIdx, setColIdx] = useState(0);
   const [showPromptPreview, setShowPromptPreview] = useState(false);
   const [addingCol, setAddingCol] = useState(false);
-  const [newColField, setNewColField] = useState<0 | 1 | 2>(0); // 0=name, 1=type, 2=description
+  const [newColField, setNewColField] = useState<0 | 1 | 2>(0);
   const [newColName, setNewColName] = useState("");
   const [newColType, setNewColType] = useState<ColumnType>("string");
   const [newColDesc, setNewColDesc] = useState("");
 
+  // Prompts state
+  const [promptProfile, setPromptProfile] = useState<PromptProfileId>(
+    settings.promptProfile,
+  );
+  const [personalRules, setPersonalRules] = useState<string[]>([
+    ...settings.personalRules,
+  ]);
+  const [promptCursor, setPromptCursor] = useState(0);
+  const [addingRule, setAddingRule] = useState(false);
+  const [newRuleInput, setNewRuleInput] = useState("");
+
   const [error, setError] = useState<string | null>(null);
 
-  const cycleModel = (delta: number) => {
-    if (choices.length === 0) return;
-    const currentIdx = choices.findIndex((c) => c.id === model);
+  const cycleChoice = (
+    list: ModelChoice[],
+    current: string,
+    setter: (v: string) => void,
+    delta: number,
+  ) => {
+    if (list.length === 0) return;
+    const currentIdx = list.findIndex((c) => c.id === current);
     const nextIdx =
-      currentIdx === -1
-        ? 0
-        : (currentIdx + delta + choices.length) % choices.length;
-    setModel(choices[nextIdx].id);
-    setModelPickerIdx(nextIdx);
+      currentIdx === -1 ? 0 : (currentIdx + delta + list.length) % list.length;
+    setter(list[nextIdx].id);
     setError(null);
   };
 
@@ -102,9 +127,10 @@ export function SettingsScreen({
     const trimmedModel = model.trim();
     if (!trimmedModel) {
       setTab("general");
-      setError("Model cannot be empty.");
+      setError("Pass 1 model cannot be empty.");
       return;
     }
+    const trimmedRefine = refineModel.trim() || "none";
     const parsedPort = Number(port.trim());
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       setTab("general");
@@ -137,30 +163,38 @@ export function SettingsScreen({
     onSave({
       ...settings,
       model: trimmedModel,
+      enableRefine,
+      refineModel: trimmedRefine,
       port: parsedPort,
       serverBin: trimmedBin,
       outputCsv: trimmedCsv,
       useCache,
       categories,
       columns,
+      promptProfile,
+      personalRules,
     });
   };
 
   useInput((input, key) => {
     // Sub-modal: Model Picker
-    if (pickingModel) {
+    if (pickingFor) {
+      const list = pickingFor === "vision" ? visionChoices : refineChoices;
       if (key.escape) {
-        setPickingModel(false);
+        setPickingFor(null);
       } else if (key.downArrow || input === "j") {
-        setModelPickerIdx((i) => (choices.length ? (i + 1) % choices.length : 0));
+        setModelPickerIdx((i) => (list.length ? (i + 1) % list.length : 0));
       } else if (key.upArrow || input === "k") {
         setModelPickerIdx((i) =>
-          choices.length ? (i - 1 + choices.length) % choices.length : 0,
+          list.length ? (i - 1 + list.length) % list.length : 0,
         );
       } else if (key.return) {
-        const chosen = choices[modelPickerIdx];
-        if (chosen) setModel(chosen.id);
-        setPickingModel(false);
+        const chosen = list[modelPickerIdx];
+        if (chosen) {
+          if (pickingFor === "vision") setModel(chosen.id);
+          else setRefineModel(chosen.id);
+        }
+        setPickingFor(null);
       }
       return;
     }
@@ -226,7 +260,11 @@ export function SettingsScreen({
         return;
       }
       if (key.return) {
-        if (newColField < 2 && newColDesc.trim() === "" && newColName.trim() !== "") {
+        if (
+          newColField < 2 &&
+          newColDesc.trim() === "" &&
+          newColName.trim() !== ""
+        ) {
           setNewColField((f) => (f + 1) as 0 | 1 | 2);
           return;
         }
@@ -236,7 +274,9 @@ export function SettingsScreen({
           .replace(/[^a-z0-9]+/g, "_")
           .replace(/^_|_$/g, "");
         if (!colKey || colKey === "source_file") {
-          setError("Enter a valid column name (letters/numbers, not 'source_file').");
+          setError(
+            "Enter a valid column name (letters/numbers, not 'source_file').",
+          );
           return;
         }
         if (columns.some((c) => c.key === colKey)) {
@@ -272,6 +312,30 @@ export function SettingsScreen({
       return;
     }
 
+    // Sub-modal: Add Personal Rule
+    if (addingRule) {
+      if (key.escape) {
+        setAddingRule(false);
+        setNewRuleInput("");
+        setError(null);
+      } else if (key.return) {
+        const cleaned = newRuleInput.trim();
+        if (!cleaned) {
+          setError("Rule cannot be empty.");
+          return;
+        }
+        setPersonalRules((prev) => [...prev, cleaned]);
+        setAddingRule(false);
+        setNewRuleInput("");
+        setError(null);
+      } else if (key.backspace || key.delete) {
+        setNewRuleInput((s) => s.slice(0, -1));
+      } else if (input && !key.ctrl && !key.meta) {
+        setNewRuleInput((s) => s + input);
+      }
+      return;
+    }
+
     // Global Settings controls
     if (key.escape) {
       onCancel();
@@ -282,7 +346,6 @@ export function SettingsScreen({
       return;
     }
 
-    // Switch tabs with Ctrl+1/2/3 or 1/2/3 (when not typing in General text fields)
     if (key.ctrl && input === "1") {
       setTab("general");
       setError(null);
@@ -295,6 +358,11 @@ export function SettingsScreen({
     }
     if (key.ctrl && input === "3") {
       setTab("columns");
+      setError(null);
+      return;
+    }
+    if (key.ctrl && input === "4") {
+      setTab("prompts");
       setError(null);
       return;
     }
@@ -314,9 +382,14 @@ export function SettingsScreen({
         setError(null);
         return;
       }
+      if (input === "4") {
+        setTab("prompts");
+        setError(null);
+        return;
+      }
     }
 
-    // Tab 1: General
+    // Tab 1: General & Models
     if (tab === "general") {
       if (key.tab) {
         setTab("categories");
@@ -341,19 +414,44 @@ export function SettingsScreen({
       }
       if (generalIdx === 0) {
         if (key.leftArrow) {
-          cycleModel(-1);
+          cycleChoice(visionChoices, model, setModel, -1);
           return;
         }
         if (key.rightArrow) {
-          cycleModel(1);
+          cycleChoice(visionChoices, model, setModel, 1);
           return;
         }
         if (key.ctrl && input === "l") {
-          setPickingModel(true);
+          const idx = visionChoices.findIndex((c) => c.id === model);
+          setModelPickerIdx(idx >= 0 ? idx : 0);
+          setPickingFor("vision");
           return;
         }
       }
-      if (generalIdx === 4) {
+      if (generalIdx === 1) {
+        if (input === " " || key.leftArrow || key.rightArrow) {
+          setEnableRefine((v) => !v);
+          setError(null);
+        }
+        return;
+      }
+      if (generalIdx === 2) {
+        if (key.leftArrow) {
+          cycleChoice(refineChoices, refineModel, setRefineModel, -1);
+          return;
+        }
+        if (key.rightArrow) {
+          cycleChoice(refineChoices, refineModel, setRefineModel, 1);
+          return;
+        }
+        if (key.ctrl && input === "l") {
+          const idx = refineChoices.findIndex((c) => c.id === refineModel);
+          setModelPickerIdx(idx >= 0 ? idx : 0);
+          setPickingFor("refine");
+          return;
+        }
+      }
+      if (generalIdx === 6) {
         if (input === " " || key.leftArrow || key.rightArrow) {
           setUseCache((v) => !v);
           setError(null);
@@ -361,7 +459,14 @@ export function SettingsScreen({
         return;
       }
 
-      const setters = [setModel, setPort, setServerBin, setOutputCsv];
+      const setters = [
+        setModel,
+        null,
+        setRefineModel,
+        setPort,
+        setServerBin,
+        setOutputCsv,
+      ];
       const setCurrent = setters[generalIdx];
       if (!setCurrent) return;
 
@@ -414,10 +519,10 @@ export function SettingsScreen({
       return;
     }
 
-    // Tab 3: Columns & Prompt
+    // Tab 3: Columns
     if (tab === "columns") {
       if (key.tab) {
-        setTab("general");
+        setTab("prompts");
         setError(null);
       } else if (key.downArrow || input === "j") {
         setColIdx((i) => (columns.length ? (i + 1) % columns.length : 0));
@@ -473,11 +578,47 @@ export function SettingsScreen({
       } else if (key.return) {
         trySave();
       }
+      return;
+    }
+
+    // Tab 4: Prompts
+    if (tab === "prompts") {
+      const totalItems = 1 + personalRules.length;
+      if (key.tab) {
+        setTab("general");
+        setError(null);
+      } else if (key.downArrow || input === "j") {
+        setPromptCursor((i) => (i + 1) % totalItems);
+      } else if (key.upArrow || input === "k") {
+        setPromptCursor((i) => (i - 1 + totalItems) % totalItems);
+      } else if (
+        promptCursor === 0 &&
+        (key.leftArrow || key.rightArrow || input === " ")
+      ) {
+        const idx = PROMPT_PROFILES.findIndex((p) => p.id === promptProfile);
+        const next =
+          (idx + (key.leftArrow ? -1 : 1) + PROMPT_PROFILES.length) %
+          PROMPT_PROFILES.length;
+        setPromptProfile(PROMPT_PROFILES[next].id);
+      } else if (input === "r" || input === "a") {
+        setAddingRule(true);
+        setNewRuleInput("");
+        setError(null);
+      } else if (input === "d" || key.delete) {
+        if (promptCursor >= 1 && promptCursor <= personalRules.length) {
+          const rIdx = promptCursor - 1;
+          setPersonalRules((prev) => prev.filter((_, i) => i !== rIdx));
+          setPromptCursor((c) => Math.max(0, c - 1));
+        }
+      } else if (key.return) {
+        trySave();
+      }
     }
   });
 
-  if (pickingModel) {
-    const localCount = choices.filter((c) => c.source === "local").length;
+  if (pickingFor) {
+    const list = pickingFor === "vision" ? visionChoices : refineChoices;
+    const localCount = list.filter((c) => c.source === "local").length;
     return (
       <Box
         flexDirection="column"
@@ -487,13 +628,13 @@ export function SettingsScreen({
         paddingY={1}
       >
         <Text bold color={THEME.cyan}>
-          ◈ Select Model ({choices.length} available — {localCount} local GGUF)
+          ◈ Select {pickingFor === "vision" ? "Pass 1 (Vision/OCR)" : "Pass 2 (Text Refine)"} Model ({list.length} available — {localCount} local GGUF)
         </Text>
         <Text color={THEME.muted}>
           Auto-discovered from Hugging Face presets & E:\003Resources\003Model
         </Text>
         <Box height={1} />
-        {choices.slice(0, 14).map((choice, idx) => {
+        {list.slice(0, 14).map((choice, idx) => {
           const active = idx === modelPickerIdx;
           return (
             <Box key={choice.id} justifyContent="space-between">
@@ -519,9 +660,14 @@ export function SettingsScreen({
     );
   }
 
-  const matched = choices.find((c) => c.id === model);
+  const matchedVision = visionChoices.find((c) => c.id === model);
+  const matchedRefine = refineChoices.find((c) => c.id === refineModel);
   const generalValues = [
     model,
+    enableRefine
+      ? "ON (run Pass 2 automatically after extraction)"
+      : "OFF (single-pass; still available via [r] in Review)",
+    refineModel,
     port,
     serverBin,
     outputCsv,
@@ -530,7 +676,9 @@ export function SettingsScreen({
 
   const livePrompt = showPromptPreview
     ? buildExtractionPrompt(columns, categories, {
-        paddlePrefix: model.toLowerCase().includes("paddleocr"),
+        profile: promptProfile === "auto" ? "credit_card" : promptProfile,
+        inputMode: "text",
+        personalRules,
       })
     : "";
 
@@ -564,14 +712,14 @@ export function SettingsScreen({
         ──────────────────────────────────────────────────────────────────────────
       </Text>
 
-      {/* Tab 1: General */}
+      {/* Tab 1: General & Models */}
       {tab === "general" && (
         <Box flexDirection="column" marginTop={1}>
           {GENERAL_FIELDS.map((field, idx) => {
             const active = idx === generalIdx;
             return (
               <Box key={field.key} flexDirection="row">
-                <Box width={25}>
+                <Box width={24}>
                   <Text color={active ? THEME.cyan : THEME.muted} bold={active}>
                     {active ? "▸ " : "  "}
                     {field.label}:
@@ -580,22 +728,36 @@ export function SettingsScreen({
                 <Box>
                   <Text
                     color={
-                      idx === 4
-                        ? useCache
+                      idx === 1
+                        ? enableRefine
                           ? THEME.emerald
                           : THEME.amber
-                        : idx === 0
-                          ? THEME.amber
-                          : THEME.text
+                        : idx === 6
+                          ? useCache
+                            ? THEME.emerald
+                            : THEME.amber
+                          : idx === 0
+                            ? THEME.amber
+                            : idx === 2
+                              ? THEME.emerald
+                              : THEME.text
                     }
                   >
                     {generalValues[idx]}
                   </Text>
-                  {active && idx < 4 && <Text color={THEME.cyan}>█</Text>}
-                  {idx === 0 && matched && (
+                  {active && idx !== 1 && idx !== 6 && (
+                    <Text color={THEME.cyan}>█</Text>
+                  )}
+                  {idx === 0 && matchedVision && (
                     <Text color={THEME.muted}>
-                      {"  "}[{matched.source === "local" ? "LOCAL" : "HF"}]{" "}
-                      {matched.label}
+                      {"  "}[{matchedVision.source === "local" ? "LOCAL" : "HF"}]{" "}
+                      {matchedVision.label}
+                    </Text>
+                  )}
+                  {idx === 2 && matchedRefine && (
+                    <Text color={THEME.muted}>
+                      {"  "}[{matchedRefine.source === "local" ? "LOCAL" : "HF"}]{" "}
+                      {matchedRefine.label}
                     </Text>
                   )}
                 </Box>
@@ -604,7 +766,7 @@ export function SettingsScreen({
           })}
           <Box marginTop={1}>
             <Text color={THEME.muted}>
-              ↑/↓ Field • ←/→ Cycle Model/Cache • Ctrl+L Model List ({choices.length}) • Tab Next Tab • Enter/Ctrl+S Save • Esc Back
+              ↑/↓ Field • ←/→ Cycle • Ctrl+L Model Picker • Tab Next Tab • Enter/Ctrl+S Save • Esc Back
             </Text>
           </Box>
         </Box>
@@ -614,7 +776,7 @@ export function SettingsScreen({
       {tab === "categories" && (
         <Box flexDirection="column" marginTop={1}>
           <Text color={THEME.muted}>
-            Allowed categories injected into the LLM prompt & JSON schema ({categories.length}):
+            Allowed categories injected into Pass 2 prompt & JSON schema ({categories.length}):
           </Text>
           <Box flexDirection="column" marginTop={1}>
             {categories.map((cat, idx) => {
@@ -652,11 +814,11 @@ export function SettingsScreen({
         </Box>
       )}
 
-      {/* Tab 3: Columns & Prompt */}
+      {/* Tab 3: Columns */}
       {tab === "columns" && (
         <Box flexDirection="column" marginTop={1}>
           <Text color={THEME.muted}>
-            Active CSV & OCR columns (source_file is always appended last):
+            Active CSV & extraction columns (source_file is always appended last):
           </Text>
           <Box flexDirection="column" marginTop={1}>
             {columns.map((col, idx) => {
@@ -733,7 +895,7 @@ export function SettingsScreen({
               paddingX={1}
             >
               <Text bold color={THEME.cyan}>
-                ◈ Live Generated LLM Prompt
+                ◈ Live Generated Pass 2 Prompt
               </Text>
               <Text color={THEME.text}>{livePrompt}</Text>
             </Box>
@@ -743,6 +905,65 @@ export function SettingsScreen({
             <Box marginTop={1}>
               <Text color={THEME.muted}>
                 ↑/↓ Move • Space Toggle • [/] Reorder • a Add Column • d Delete • p {showPromptPreview ? "Hide" : "Preview"} Prompt • r Reset • Enter/Ctrl+S Save
+              </Text>
+            </Box>
+          )}
+        </Box>
+      )}
+
+      {/* Tab 4: Prompts */}
+      {tab === "prompts" && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text
+            color={promptCursor === 0 ? THEME.cyan : THEME.text}
+            bold={promptCursor === 0}
+          >
+            {promptCursor === 0 ? "▸ " : "  "}Prompt Profile (←/→):{" "}
+            <Text color={THEME.amber}>
+              {PROMPT_PROFILES.find((p) => p.id === promptProfile)?.label ??
+                promptProfile}
+            </Text>
+          </Text>
+
+          <Box marginTop={1} flexDirection="column">
+            <Text color={THEME.muted} bold>
+              Personal Rules ({personalRules.length}) — appended to Pass 2 prompt:
+            </Text>
+            {personalRules.length === 0 ? (
+              <Text color={THEME.muted}>
+                {"  "}(none — press [a] to add a personal rule)
+              </Text>
+            ) : (
+              personalRules.map((rule, idx) => {
+                const cursorPos = 1 + idx;
+                const active = promptCursor === cursorPos;
+                return (
+                  <Text
+                    key={`${rule}-${idx}`}
+                    color={active ? THEME.cyan : THEME.text}
+                    bold={active}
+                  >
+                    {active ? "▸ " : "  "}• {rule}
+                  </Text>
+                );
+              })
+            )}
+          </Box>
+
+          {addingRule && (
+            <Box marginTop={1}>
+              <Text color={THEME.amber} bold>
+                New Personal Rule:{" "}
+              </Text>
+              <Text color={THEME.text}>{newRuleInput}</Text>
+              <Text color={THEME.cyan}>█</Text>
+            </Box>
+          )}
+
+          {!addingRule && (
+            <Box marginTop={1}>
+              <Text color={THEME.muted}>
+                ↑/↓ Move • ←/→ Profile • a Add Rule • d Delete Rule • Enter/Ctrl+S Save • Esc Back
               </Text>
             </Box>
           )}

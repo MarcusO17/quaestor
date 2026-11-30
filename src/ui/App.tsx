@@ -4,10 +4,15 @@ import { Box, Text, useApp, useInput } from "ink";
 import { openImageViewer, pickFolderDialog, pickImagesDialog } from "../dialog.js";
 import * as exporter from "../exporter.js";
 import { isPdfFile } from "../pdf.js";
-import { activeColumns, type BudgetRow } from "../schema.js";
-import { LlamaServer, type ServerConfig } from "../server.js";
+import { activeColumns, type BudgetRow, PROMPT_PROFILES } from "../schema.js";
+import type { ServerConfig } from "../server.js";
 import { saveSettings, type UserSettings } from "../settings.js";
-import { runBatch, scanImages, type WorkerEvent } from "../worker.js";
+import {
+  runBatch,
+  runRefineRows,
+  scanImages,
+  type WorkerEvent,
+} from "../worker.js";
 import { type HomeAction, HomeScreen } from "./HomeScreen.js";
 import { InsertModal, type InsertPrefill } from "./InsertModal.js";
 import { PathModal } from "./PathModal.js";
@@ -134,7 +139,7 @@ export function App({ config }: { config: AppConfig }) {
   const [llmStatus, setLlmStatus] = useState<
     "idle" | "starting" | "ready" | "error"
   >("idle");
-  const [llmError, setLlmError] = useState<string | null>(null);
+  const [llmLabel, setLlmLabel] = useState<string>("");
 
   const [runTotal, setRunTotal] = useState(0);
   const [runDone, setRunDone] = useState(0);
@@ -145,9 +150,6 @@ export function App({ config }: { config: AppConfig }) {
   const [cancelling, setCancelling] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
-  const serverAbortRef = useRef<AbortController | null>(null);
-  const serverPromiseRef = useRef<Promise<LlamaServer> | null>(null);
-  const serverInstanceRef = useRef<LlamaServer | null>(null);
 
   const pushLog = useCallback((kind: Notice["kind"], text: string) => {
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 120);
@@ -157,70 +159,6 @@ export function App({ config }: { config: AppConfig }) {
       { time: nowTime(), kind, text: clean },
     ]);
   }, []);
-
-  const stopBackgroundServer = useCallback(() => {
-    if (serverInstanceRef.current || serverPromiseRef.current) {
-      pushLog("info", "Stopping background llama-server.");
-    }
-    serverAbortRef.current?.abort();
-    serverAbortRef.current = null;
-    serverInstanceRef.current?.stop();
-    serverInstanceRef.current = null;
-    serverPromiseRef.current = null;
-    setLlmStatus("idle");
-    setLlmError(null);
-  }, [pushLog]);
-
-  const ensureBackgroundServer = useCallback(
-    (activeSettings: UserSettings = settings) => {
-      if (serverInstanceRef.current?.isRunning || serverPromiseRef.current) {
-        return;
-      }
-      const controller = new AbortController();
-      serverAbortRef.current = controller;
-      setLlmStatus("starting");
-      setLlmError(null);
-      pushLog(
-        "info",
-        `Starting llama-server (-hf ${activeSettings.model} --port ${activeSettings.port} --temp 0)`,
-      );
-
-      const promise = LlamaServer.start(
-        toServerConfig(activeSettings),
-        controller.signal,
-        (line) => {
-          if (
-            /error|failed|download|loading|listening|model|clip|mmproj|warming/i.test(
-              line,
-            )
-          ) {
-            pushLog("info", `[llama] ${line}`);
-          }
-        },
-      );
-      serverPromiseRef.current = promise;
-
-      promise
-        .then((srv) => {
-          if (controller.signal.aborted) {
-            srv.stop();
-            return;
-          }
-          serverInstanceRef.current = srv;
-          setLlmStatus("ready");
-          pushLog("success", `llama-server ready on ${srv.baseUrl}`);
-        })
-        .catch((err) => {
-          if (controller.signal.aborted) return;
-          serverPromiseRef.current = null;
-          const msg = err instanceof Error ? err.message : String(err);
-          setLlmStatus("error");
-          setLlmError(msg);
-          pushLog("error", `llama-server failed: ${msg}`);
-        });
-    },
-    [settings, pushLog],
-  );
 
   const refreshImages = useCallback(
     (
@@ -253,7 +191,6 @@ export function App({ config }: { config: AppConfig }) {
   useEffect(() => {
     if (config.startScreen === "picker") {
       refreshImages(config.dir, config.preselectFile, config.settings);
-      ensureBackgroundServer(config.settings);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -261,45 +198,39 @@ export function App({ config }: { config: AppConfig }) {
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
-      serverAbortRef.current?.abort();
-      serverInstanceRef.current?.stop();
     };
   }, []);
 
   const quitApp = useCallback(() => {
     abortRef.current?.abort();
-    stopBackgroundServer();
     exit();
-  }, [exit, stopBackgroundServer]);
+  }, [exit]);
 
   const startBatch = useCallback(() => {
     const selected = images.filter((i) => i.selected).map((i) => i.path);
     if (selected.length === 0) {
-      setNotice({ kind: "warning", text: "Select at least one image first." });
+      setNotice({ kind: "warning", text: "Select at least one file first." });
       return;
     }
-
-    ensureBackgroundServer(settings);
 
     setRows([]);
     setReviewIdx(0);
     setRunTotal(selected.length);
     setRunDone(0);
     setRunFailed(0);
-    setRunStatus("Preparing batch...");
+    setRunStatus("Preparing sequential 2-pass batch...");
     setStreamMeta("");
     setStreamTail("");
     setCancelling(false);
     setNotice(null);
     setScreen({ name: "running" });
-    pushLog("info", `Started batch OCR for ${selected.length} image(s).`);
+    pushLog(
+      "info",
+      `Started batch for ${selected.length} file(s) (Pass 2: ${settings.refineModel}).`,
+    );
 
     const controller = new AbortController();
     abortRef.current = controller;
-
-    const sharedServer = serverInstanceRef.current?.isRunning
-      ? Promise.resolve(serverInstanceRef.current)
-      : (serverPromiseRef.current ?? undefined);
 
     void runBatch(
       {
@@ -307,31 +238,41 @@ export function App({ config }: { config: AppConfig }) {
         cachePath: settings.cachePath,
         useCache: settings.useCache,
         serverConfig: toServerConfig(settings),
+        enableRefine: settings.enableRefine,
+        refineModel: settings.refineModel,
         columns: settings.columns,
         categories: settings.categories,
+        promptProfile: settings.promptProfile,
+        personalRules: settings.personalRules,
+        customPromptNote: settings.customPromptNote,
         pdfPages: pdfPagesMap,
-        sharedServer,
       },
       (ev: WorkerEvent) => {
         switch (ev.type) {
           case "server_starting":
-            setRunStatus(
-              `Starting llama-server (${settings.model}) on port ${settings.port}...`,
-            );
-            pushLog("info", "Waiting for llama-server /health...");
+            setLlmStatus("starting");
+            setLlmLabel(ev.passLabel);
+            setRunStatus(`Starting ${ev.passLabel}: ${ev.model}...`);
+            pushLog("info", `Starting ${ev.passLabel} (${ev.model})...`);
             break;
           case "server_log":
-            if (/error|failed|download|loading|listening|model/i.test(ev.line)) {
+            if (
+              /error|failed|download|loading|listening|model|clip|mmproj/i.test(
+                ev.line,
+              )
+            ) {
               pushLog("info", `[llama] ${ev.line}`);
             }
             break;
           case "server_ready":
-            setRunStatus("llama-server ready");
-            pushLog("success", "llama-server passed /health check.");
+            setLlmStatus("ready");
+            setLlmLabel(ev.passLabel);
+            setRunStatus(`${ev.passLabel} ready`);
+            pushLog("success", `${ev.passLabel} ready.`);
             break;
           case "processing_file":
             setRunStatus(
-              `Extracting [${ev.index + 1}/${ev.total}] ${ev.filename}...`,
+              `Processing [${ev.index + 1}/${ev.total}] ${ev.filename}...`,
             );
             setStreamMeta("");
             setStreamTail("");
@@ -345,7 +286,7 @@ export function App({ config }: { config: AppConfig }) {
             break;
           case "stream_update":
             setStreamMeta(
-              `Page ${ev.page}/${ev.totalPages} • ${ev.tokens} tok • ${ev.tokPerSec.toFixed(1)} tok/s`,
+              `${ev.passLabel} • Page ${ev.page}/${ev.totalPages} • ${ev.tokens} tok • ${ev.tokPerSec.toFixed(1)} tok/s`,
             );
             setStreamTail(ev.preview);
             break;
@@ -354,7 +295,7 @@ export function App({ config }: { config: AppConfig }) {
             setRows((prev) => [...prev, ...ev.rows]);
             pushLog(
               "success",
-              `[${ev.fromCache ? "cached" : "ocr"}] ${ev.filename} → ${ev.rows.length} row(s)`,
+              `[${ev.fromCache ? "cached" : "done"}] ${ev.filename} → ${ev.rows.length} row(s)`,
             );
             break;
           case "file_failed":
@@ -364,17 +305,20 @@ export function App({ config }: { config: AppConfig }) {
             break;
           case "fatal_error":
             abortRef.current = null;
+            setLlmStatus("error");
             pushLog("error", `Fatal: ${ev.error}`);
             setNotice({ kind: "error", text: ev.error });
             setScreen({ name: "picker" });
             break;
           case "batch_finished":
             abortRef.current = null;
+            setLlmStatus("idle");
+            setLlmLabel("");
             refreshImages();
             if (ev.cancelled) {
               pushLog(
                 "warning",
-                `Batch cancelled (${ev.succeeded} ok, ${ev.failed} err).`,
+                `Batch cancelled (${ev.succeeded} ok, ${ev.failed} err). Server stopped.`,
               );
               setNotice({
                 kind: "warning",
@@ -383,7 +327,7 @@ export function App({ config }: { config: AppConfig }) {
             } else if (ev.failed > 0) {
               pushLog(
                 "warning",
-                `Batch finished: ${ev.succeeded} ok, ${ev.failed} failed.`,
+                `Batch finished: ${ev.succeeded} ok, ${ev.failed} failed. Server stopped.`,
               );
               setNotice({
                 kind: "warning",
@@ -392,7 +336,7 @@ export function App({ config }: { config: AppConfig }) {
             } else {
               pushLog(
                 "success",
-                `Batch finished: ${ev.succeeded} file(s) extracted.`,
+                `Batch finished: ${ev.succeeded} file(s) extracted. Server stopped.`,
               );
               setNotice({
                 kind: "success",
@@ -405,17 +349,126 @@ export function App({ config }: { config: AppConfig }) {
       },
       controller.signal,
     );
-  }, [images, settings, pdfPagesMap, ensureBackgroundServer, refreshImages, pushLog]);
+  }, [images, settings, pdfPagesMap, refreshImages, pushLog]);
+
+  const startRefineReviewRows = useCallback(() => {
+    if (rows.length === 0) {
+      setNotice({ kind: "warning", text: "No rows to refine." });
+      return;
+    }
+
+    const inputRows = [...rows];
+    setRows([]);
+    setReviewIdx(0);
+    setRunTotal(Math.max(1, Math.ceil(inputRows.length / 30)));
+    setRunDone(0);
+    setRunFailed(0);
+    setRunStatus(`Refining ${inputRows.length} row(s) with ${settings.refineModel}...`);
+    setStreamMeta("");
+    setStreamTail("");
+    setCancelling(false);
+    setNotice(null);
+    setScreen({ name: "running" });
+    pushLog(
+      "info",
+      `Started on-demand Refine/Enrich for ${inputRows.length} row(s) (${settings.refineModel}).`,
+    );
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    void runRefineRows(
+      {
+        rows: inputRows,
+        serverConfig: toServerConfig(settings),
+        refineModel: settings.refineModel,
+        columns: settings.columns,
+        categories: settings.categories,
+        personalRules: settings.personalRules,
+      },
+      (ev: WorkerEvent) => {
+        switch (ev.type) {
+          case "server_starting":
+            setLlmStatus("starting");
+            setLlmLabel(ev.passLabel);
+            setRunStatus(`Starting ${ev.passLabel}: ${ev.model}...`);
+            pushLog("info", `Starting ${ev.passLabel}...`);
+            break;
+          case "server_log":
+            if (/error|failed|download|loading|listening|model/i.test(ev.line)) {
+              pushLog("info", `[llama] ${ev.line}`);
+            }
+            break;
+          case "server_ready":
+            setLlmStatus("ready");
+            setLlmLabel(ev.passLabel);
+            setRunStatus(`${ev.passLabel} ready`);
+            pushLog("success", `${ev.passLabel} ready.`);
+            break;
+          case "processing_file":
+            setRunStatus(
+              `Refining chunk [${ev.index + 1}/${ev.total}] (${ev.filename})...`,
+            );
+            setStreamMeta("");
+            setStreamTail("");
+            break;
+          case "file_log":
+            pushLog("info", ev.text);
+            break;
+          case "stream_update":
+            setStreamMeta(
+              `${ev.passLabel} • Chunk ${ev.page}/${ev.totalPages} • ${ev.tokens} tok • ${ev.tokPerSec.toFixed(1)} tok/s`,
+            );
+            setStreamTail(ev.preview);
+            break;
+          case "file_succeeded":
+            setRunDone((d) => d + 1);
+            setRows((prev) => [...prev, ...ev.rows]);
+            break;
+          case "file_failed":
+            setRunDone((d) => d + 1);
+            setRunFailed((f) => f + 1);
+            pushLog("error", `[refine err] ${ev.filename}: ${ev.error}`);
+            break;
+          case "fatal_error":
+            abortRef.current = null;
+            setLlmStatus("error");
+            setRows(inputRows);
+            pushLog("error", `Refine failed: ${ev.error}`);
+            setNotice({ kind: "error", text: ev.error });
+            setScreen({ name: "review" });
+            break;
+          case "batch_finished":
+            abortRef.current = null;
+            setLlmStatus("idle");
+            setLlmLabel("");
+            if (ev.cancelled) {
+              setRows(inputRows);
+              setNotice({
+                kind: "warning",
+                text: "Refine cancelled; restored original rows.",
+              });
+            } else {
+              setNotice({
+                kind: "success",
+                text: `Refined & enriched rows with ${path.basename(settings.refineModel)}. Press [e] to export.`,
+              });
+            }
+            setScreen({ name: "review" });
+            break;
+        }
+      },
+      controller.signal,
+    );
+  }, [rows, settings, pushLog]);
 
   const viewPhotoByFilename = useCallback(
     (filename: string, explicitPath?: string) => {
       const targetPath =
-        explicitPath ??
-        sourcePaths[filename] ??
-        path.join(dir, filename);
+        explicitPath ?? sourcePaths[filename] ?? path.join(dir, filename);
       try {
         openImageViewer(targetPath);
-        pushLog("info", `Opened photo: ${filename}`);
+        pushLog("info", `Opened file: ${filename}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         pushLog("error", msg);
@@ -429,7 +482,7 @@ export function App({ config }: { config: AppConfig }) {
     setDialogOpen(true);
     setNotice({
       kind: "info",
-      text: "Waiting for Windows Explorer image selection...",
+      text: "Waiting for Windows Explorer file selection...",
     });
     void pickImagesDialog(dir)
       .then((selectedFiles) => {
@@ -462,12 +515,11 @@ export function App({ config }: { config: AppConfig }) {
           return next;
         });
         setPickerIdx(0);
-        ensureBackgroundServer(settings);
         setScreen({ name: "picker" });
-        pushLog("success", `Picked ${selectedFiles.length} image(s) via Explorer.`);
+        pushLog("success", `Picked ${selectedFiles.length} file(s) via Explorer.`);
         setNotice({
           kind: "success",
-          text: `Selected ${selectedFiles.length} image(s) from Explorer.`,
+          text: `Selected ${selectedFiles.length} file(s) from Explorer.`,
         });
       })
       .catch((err) => {
@@ -479,7 +531,7 @@ export function App({ config }: { config: AppConfig }) {
       .finally(() => {
         setDialogOpen(false);
       });
-  }, [dir, settings, ensureBackgroundServer]);
+  }, [dir, settings, pushLog]);
 
   const openFolderPicker = useCallback(() => {
     setDialogOpen(true);
@@ -496,7 +548,6 @@ export function App({ config }: { config: AppConfig }) {
         setDir(selectedFolder);
         setPreselectFile(undefined);
         refreshImages(selectedFolder, undefined, settings);
-        ensureBackgroundServer(settings);
         setScreen({ name: "picker" });
         pushLog("success", `Loaded folder via Explorer: ${selectedFolder}`);
         setNotice({
@@ -513,7 +564,7 @@ export function App({ config }: { config: AppConfig }) {
       .finally(() => {
         setDialogOpen(false);
       });
-  }, [dir, settings, refreshImages, ensureBackgroundServer]);
+  }, [dir, settings, refreshImages, pushLog]);
 
   const handleHomeAction = useCallback(
     (action: HomeAction) => {
@@ -526,7 +577,6 @@ export function App({ config }: { config: AppConfig }) {
           break;
         case "browse_current":
           refreshImages(dir, undefined, settings);
-          ensureBackgroundServer(settings);
           setScreen({ name: "picker" });
           break;
         case "manual_entry":
@@ -543,15 +593,7 @@ export function App({ config }: { config: AppConfig }) {
           break;
       }
     },
-    [
-      openImagesPicker,
-      openFolderPicker,
-      refreshImages,
-      dir,
-      settings,
-      ensureBackgroundServer,
-      quitApp,
-    ],
+    [openImagesPicker, openFolderPicker, refreshImages, dir, settings, quitApp],
   );
 
   useInput(
@@ -612,6 +654,43 @@ export function App({ config }: { config: AppConfig }) {
               text: "Page selection is only available for .pdf files.",
             });
           }
+        } else if (input === "t") {
+          const idx = PROMPT_PROFILES.findIndex(
+            (p) => p.id === settings.promptProfile,
+          );
+          const nextProfile =
+            PROMPT_PROFILES[(idx + 1) % PROMPT_PROFILES.length];
+          const updated = { ...settings, promptProfile: nextProfile.id };
+          setSettings(updated);
+          try {
+            saveSettings(updated);
+          } catch {
+            // Non-fatal
+          }
+          pushLog("info", `Prompt profile set to: ${nextProfile.label}`);
+          setNotice({
+            kind: "info",
+            text: `Prompt profile: ${nextProfile.label}`,
+          });
+        } else if (input === "2") {
+          const updated = {
+            ...settings,
+            enableRefine: !settings.enableRefine,
+          };
+          setSettings(updated);
+          try {
+            saveSettings(updated);
+          } catch {
+            // Non-fatal
+          }
+          pushLog(
+            "info",
+            `Auto Pass 2 Refine/Enrich toggled ${updated.enableRefine ? "ON" : "OFF"}.`,
+          );
+          setNotice({
+            kind: "info",
+            text: `Pass 2 Refine/Enrich: ${updated.enableRefine ? "ON" : "OFF"}`,
+          });
         } else if (input === "s") {
           setScreen({ name: "settings" });
         } else if (input === "l") {
@@ -655,6 +734,8 @@ export function App({ config }: { config: AppConfig }) {
           if (rows[reviewIdx]) {
             setScreen({ name: "edit_row", rowIndex: reviewIdx });
           }
+        } else if (input === "r") {
+          startRefineReviewRows();
         } else if (input === "i") {
           setScreen({ name: "insert", returnTo: "review" });
         } else if (input === "e") {
@@ -670,7 +751,10 @@ export function App({ config }: { config: AppConfig }) {
             );
             setRows([]);
             setReviewIdx(0);
-            pushLog("success", `Appended ${count} row(s) to ${settings.outputCsv}.`);
+            pushLog(
+              "success",
+              `Appended ${count} row(s) to ${settings.outputCsv}.`,
+            );
             setNotice({
               kind: "success",
               text: `Appended ${count} row(s) to ${settings.outputCsv}.`,
@@ -723,9 +807,7 @@ export function App({ config }: { config: AppConfig }) {
           ? THEME.coral
           : THEME.muted;
 
-  const returnScreen = (
-    target: "home" | "picker" | "review",
-  ): Screen => {
+  const returnScreen = (target: "home" | "picker" | "review"): Screen => {
     if (target === "home") return { name: "home" };
     if (target === "picker") return { name: "picker" };
     return { name: "review" };
@@ -762,10 +844,10 @@ export function App({ config }: { config: AppConfig }) {
                 }
               >
                 {llmStatus === "ready"
-                  ? "LLM: ready"
+                  ? `${llmLabel || "LLM"}: ready`
                   : llmStatus === "error"
-                    ? `LLM: error${llmError ? ` (${llmError.slice(0, 32)})` : ""}`
-                    : "LLM: starting..."}
+                    ? "LLM: error"
+                    : `${llmLabel || "LLM"}: starting...`}
               </Text>
             </>
           )}
@@ -790,24 +872,15 @@ export function App({ config }: { config: AppConfig }) {
             settings={settings}
             onCancel={() => setScreen({ name: "home" })}
             onSave={(next) => {
-              const serverChanged =
-                next.model !== settings.model ||
-                next.port !== settings.port ||
-                next.serverBin !== settings.serverBin;
               try {
                 saveSettings(next);
               } catch {
-                // Non-fatal if working dir is read-only
+                // Non-fatal
               }
               setSettings(next);
-              if (serverChanged) {
-                stopBackgroundServer();
-              }
               setNotice({
                 kind: "success",
-                text: serverChanged
-                  ? `Saved settings (model: ${next.model}).`
-                  : "Saved settings.",
+                text: `Saved settings (Pass 2: ${path.basename(next.refineModel)}).`,
               });
               setScreen({ name: "home" });
             }}
@@ -818,19 +891,25 @@ export function App({ config }: { config: AppConfig }) {
           <Box
             flexDirection="column"
             borderStyle="round"
-            borderColor="gray"
+            borderColor={THEME.border}
             paddingX={1}
           >
-            <Text bold>
-              Photos in {dir} ({selectedCount}/{images.length} selected)
+            <Text bold color={THEME.text}>
+              Photos/PDFs in {dir} ({selectedCount}/{images.length} selected) • Profile:{" "}
+              <Text color={THEME.amber}>{settings.promptProfile}</Text> • Refine:{" "}
+              <Text color={settings.enableRefine ? THEME.emerald : THEME.muted}>
+                {settings.enableRefine
+                  ? `ON (${path.basename(settings.refineModel)})`
+                  : "OFF"}
+              </Text>
             </Text>
             {images.length === 0 ? (
               <Box flexDirection="column" marginY={1}>
-                <Text color="gray">
+                <Text color={THEME.muted}>
                   No supported files found (.jpg, .jpeg, .png, .webp, .gif, .bmp, .pdf).
                 </Text>
-                <Text color="blue">
-                  Press [o] to pick images, [f] to pick a folder, [p] to paste a path, or [i] for manual entry.
+                <Text color={THEME.cyan}>
+                  Press [o] to pick files, [f] to pick a folder, [p] to paste a path, or [i] for manual entry.
                 </Text>
               </Box>
             ) : (
@@ -845,7 +924,13 @@ export function App({ config }: { config: AppConfig }) {
                 return (
                   <Box key={img.path} justifyContent="space-between">
                     <Text
-                      color={active ? THEME.cyan : img.selected ? THEME.text : THEME.muted}
+                      color={
+                        active
+                          ? THEME.cyan
+                          : img.selected
+                            ? THEME.text
+                            : THEME.muted
+                      }
                       bold={active}
                     >
                       {active ? "▸ " : "  "}
@@ -965,7 +1050,9 @@ export function App({ config }: { config: AppConfig }) {
                     const val = r[col.key];
                     if (col.type === "number") {
                       const num = Number(val ?? 0);
-                      return (Number.isFinite(num) ? num.toFixed(2) : "0.00").padStart(8);
+                      return (
+                        Number.isFinite(num) ? num.toFixed(2) : "0.00"
+                      ).padStart(8);
                     }
                     if (col.type === "date") {
                       return String(val || "----").padEnd(10);
@@ -1082,7 +1169,6 @@ export function App({ config }: { config: AppConfig }) {
               setDir(newDir);
               setPreselectFile(undefined);
               refreshImages(newDir, undefined, settings);
-              ensureBackgroundServer(settings);
               setNotice({ kind: "info", text: `Loaded folder ${newDir}` });
               setScreen({ name: "picker" });
             }}
@@ -1090,8 +1176,7 @@ export function App({ config }: { config: AppConfig }) {
               setDir(newDir);
               setPreselectFile(file);
               refreshImages(newDir, file, settings);
-              ensureBackgroundServer(settings);
-              setNotice({ kind: "info", text: `Targeted image ${file}` });
+              setNotice({ kind: "info", text: `Targeted file ${file}` });
               setScreen({ name: "picker" });
             }}
           />
@@ -1134,21 +1219,23 @@ export function App({ config }: { config: AppConfig }) {
       {/* Footer Keybind Bar */}
       <Box>
         {screen.name === "home" && (
-          <Text color="gray">
-            ↑/↓ Navigate • Enter Select • o Pick Images • f Pick Folder • i Manual • s Settings • q Quit
+          <Text color={THEME.muted}>
+            ↑/↓ Navigate • Enter Select • o Pick Files • f Pick Folder • i Manual • s Settings • q Quit
           </Text>
         )}
         {screen.name === "picker" && (
           <Text color={THEME.muted}>
-            ↑/↓ Move • Space Toggle • g PDF Pages • v View • o Files • f Folder • Enter Run OCR • l Log • s Settings • Esc Home • q Quit
+            ↑/↓ Move • Space Toggle • g PDF Pages • 2 Refine ON/OFF • t Profile • v View • o Files • Enter Run • l Log • s Settings • Esc Home • q Quit
           </Text>
         )}
         {screen.name === "running" && (
-          <Text color="gray">Esc Cancel Batch • l Toggle Log • Ctrl+C Quit</Text>
+          <Text color={THEME.muted}>
+            Esc Cancel Batch • l Toggle Log • Ctrl+C Quit
+          </Text>
         )}
         {screen.name === "review" && (
-          <Text color="gray">
-            ↑/↓ Move • v View Photo • Enter Edit Row • d Delete • e Export to CSV • l Log • i Manual • Esc Back • q Quit
+          <Text color={THEME.muted}>
+            ↑/↓ Move • r Refine/Enrich • v View • Enter Edit • d Delete • e Export CSV • l Log • i Manual • Esc Back • q Quit
           </Text>
         )}
       </Box>

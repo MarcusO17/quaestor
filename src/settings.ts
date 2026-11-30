@@ -6,8 +6,15 @@ import {
   type ColumnType,
   DEFAULT_CATEGORIES,
   DEFAULT_COLUMNS,
+  PROMPT_PROFILES,
+  type PromptProfileId,
 } from "./schema.js";
-import { DEFAULT_MODEL, DEFAULT_PORT, resolveDefaultBinary } from "./server.js";
+import {
+  DEFAULT_MODEL,
+  DEFAULT_PORT,
+  DEFAULT_REFINE_MODEL,
+  resolveDefaultBinary,
+} from "./server.js";
 
 export const DEFAULT_SETTINGS_PATH = ".quaestor_settings.json";
 
@@ -18,12 +25,17 @@ export interface ModelChoice {
   sizeLabel?: string;
 }
 
-export const MODEL_PRESETS: ReadonlyArray<ModelChoice> = [
+export const VISION_MODEL_PRESETS: ReadonlyArray<ModelChoice> = [
   { id: "Qwen/Qwen3-VL-2B-Instruct-GGUF:Q8_0", label: "Qwen3-VL 2B Instruct (Q8_0)", source: "hf" },
   { id: "Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M", label: "Qwen3-VL 2B Instruct (Q4_K_M)", source: "hf" },
   { id: "PaddlePaddle/PaddleOCR-VL-1.6-GGUF", label: "PaddleOCR-VL 1.6 (0.9B)", source: "hf" },
   { id: "ggml-org/GLM-OCR-GGUF:Q8_0", label: "GLM-OCR (Q8_0)", source: "hf" },
   { id: "Abiray/OvisOCR2-GGUF:Q8_0", label: "OvisOCR2 (0.8B Q8_0)", source: "hf" },
+];
+
+export const REFINE_MODEL_PRESETS: ReadonlyArray<ModelChoice> = [
+  { id: "ggml-org/Qwen3.5-4B-GGUF:Q4_K_M", label: "Qwen3.5 4B (Q4_K_M)", source: "hf" },
+  { id: "AtomicChat/Qwen3.5-4B-GGUF:Q4_K_M", label: "Qwen3.5 4B AtomicChat (Q4_K_M)", source: "hf" },
 ];
 
 function formatBytes(bytes: number): string {
@@ -32,10 +44,6 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-/**
- * Discovers local `.gguf` models from `E:\003Resources\003Model` (and `LLAMA_MODEL_PATH` / `./models`),
- * excluding standalone `mmproj` projector files.
- */
 export function discoverLocalGgufModels(): ModelChoice[] {
   const seen = new Set<string>();
   const results: ModelChoice[] = [];
@@ -85,12 +93,21 @@ export function discoverLocalGgufModels(): ModelChoice[] {
   return results;
 }
 
-export function listAllModelChoices(): ModelChoice[] {
-  return [...MODEL_PRESETS, ...discoverLocalGgufModels()];
+export function listVisionModelChoices(): ModelChoice[] {
+  return [...VISION_MODEL_PRESETS, ...discoverLocalGgufModels()];
+}
+
+export function listRefineModelChoices(): ModelChoice[] {
+  return [...REFINE_MODEL_PRESETS, ...discoverLocalGgufModels()];
 }
 
 export interface UserSettings {
+  /** Pass 1 Vision/OCR model (photos & scanned PDFs). */
   model: string;
+  /** Whether to automatically run Pass 2 Refine/Enrich during batch extraction. */
+  enableRefine: boolean;
+  /** Pass 2 Text-only refine/enrich model (e.g. Qwen3.5 4B Q4_K_M). */
+  refineModel: string;
   port: number;
   serverBin: string;
   outputCsv: string;
@@ -98,11 +115,16 @@ export interface UserSettings {
   useCache: boolean;
   categories: string[];
   columns: ColumnSpec[];
+  promptProfile: PromptProfileId;
+  personalRules: string[];
+  customPromptNote: string;
 }
 
 export function defaultSettings(): UserSettings {
   return {
     model: DEFAULT_MODEL,
+    enableRefine: true,
+    refineModel: DEFAULT_REFINE_MODEL,
     port: DEFAULT_PORT,
     serverBin: resolveDefaultBinary(),
     outputCsv: DEFAULT_CSV_PATH,
@@ -110,6 +132,9 @@ export function defaultSettings(): UserSettings {
     useCache: true,
     categories: [...DEFAULT_CATEGORIES],
     columns: DEFAULT_COLUMNS.map((c) => ({ ...c })),
+    promptProfile: "auto",
+    personalRules: ["Default currency is MYR (strip RM prefix)."],
+    customPromptNote: "",
   };
 }
 
@@ -122,7 +147,10 @@ function sanitizeColumns(raw: unknown): ColumnSpec[] | null {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Partial<ColumnSpec>;
-    const key = typeof obj.key === "string" ? obj.key.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_") : "";
+    const key =
+      typeof obj.key === "string"
+        ? obj.key.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_")
+        : "";
     if (!key || key === "source_file" || seen.has(key)) continue;
     seen.add(key);
 
@@ -164,11 +192,46 @@ export function loadSettings(
       : defaults.categories;
 
     const columns = sanitizeColumns(raw.columns) ?? defaults.columns;
+    const validProfiles = new Set<string>(PROMPT_PROFILES.map((p) => p.id));
+    const promptProfile: PromptProfileId =
+      typeof raw.promptProfile === "string" && validProfiles.has(raw.promptProfile)
+        ? (raw.promptProfile as PromptProfileId)
+        : defaults.promptProfile;
+    const personalRules = Array.isArray(raw.personalRules)
+      ? raw.personalRules
+          .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          .map((r) => r.trim())
+      : defaults.personalRules;
+    const customPromptNote =
+      typeof raw.customPromptNote === "string"
+        ? raw.customPromptNote.trim()
+        : defaults.customPromptNote;
+
+    const parsedRefineModel =
+      typeof raw.refineModel === "string" &&
+      raw.refineModel.trim() &&
+      raw.refineModel.trim().toLowerCase() !== "none"
+        ? raw.refineModel.trim()
+        : defaults.refineModel;
+    const enableRefine =
+      typeof raw.enableRefine === "boolean"
+        ? raw.enableRefine
+        : raw.refineModel?.trim().toLowerCase() === "none"
+          ? false
+          : defaults.enableRefine;
 
     return {
-      model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : defaults.model,
+      model:
+        typeof raw.model === "string" && raw.model.trim()
+          ? raw.model.trim()
+          : defaults.model,
+      enableRefine,
+      refineModel: parsedRefineModel,
       port:
-        typeof raw.port === "number" && Number.isInteger(raw.port) && raw.port > 0 && raw.port <= 65535
+        typeof raw.port === "number" &&
+        Number.isInteger(raw.port) &&
+        raw.port > 0 &&
+        raw.port <= 65535
           ? raw.port
           : defaults.port,
       serverBin:
@@ -183,9 +246,13 @@ export function loadSettings(
         typeof raw.cachePath === "string" && raw.cachePath.trim()
           ? raw.cachePath.trim()
           : defaults.cachePath,
-      useCache: typeof raw.useCache === "boolean" ? raw.useCache : defaults.useCache,
+      useCache:
+        typeof raw.useCache === "boolean" ? raw.useCache : defaults.useCache,
       categories: categories.length > 0 ? categories : defaults.categories,
       columns,
+      promptProfile,
+      personalRules,
+      customPromptNote,
     };
   } catch {
     return defaults;
@@ -196,5 +263,9 @@ export function saveSettings(
   settings: UserSettings,
   settingsPath = DEFAULT_SETTINGS_PATH,
 ): void {
-  fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+  fs.writeFileSync(
+    settingsPath,
+    `${JSON.stringify(settings, null, 2)}\n`,
+    "utf8",
+  );
 }

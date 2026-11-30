@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_MODEL = "Qwen/Qwen3-VL-2B-Instruct-GGUF:Q8_0";
+export const DEFAULT_REFINE_MODEL = "ggml-org/Qwen3.5-4B-GGUF:Q4_K_M";
 export const DEFAULT_PORT = 8080;
 
 export interface ServerConfig {
@@ -227,5 +228,39 @@ export class LlamaServer {
         }
       }
     }
+  }
+
+  /**
+   * Stops the child process and waits until it exits so VRAM and the TCP port
+   * are fully released before launching the Pass 2 model.
+   */
+  async stopAndWait(timeoutMs = 5000): Promise<void> {
+    if (this.exited) {
+      process.removeListener("exit", this.onProcessExit);
+      return;
+    }
+
+    const exitPromise = new Promise<void>((resolve) => {
+      const done = () => resolve();
+      this.child.once("exit", done);
+      this.child.once("close", done);
+    });
+
+    this.stop();
+
+    await Promise.race([
+      exitPromise,
+      sleep(timeoutMs).then(() => {
+        if (!this.exited) {
+          try {
+            this.child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }),
+    ]);
+    // Brief grace pause on Windows for socket & VRAM release
+    await sleep(250);
   }
 }

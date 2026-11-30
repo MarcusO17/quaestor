@@ -1,20 +1,43 @@
 import path from "node:path";
 import sharp from "sharp";
-import { isPdfFile, renderPdfPagesToPng } from "./pdf.js";
 import {
   type BudgetRow,
   buildExtractionPrompt,
   buildJsonSchema,
+  buildPass1OcrPrompt,
+  buildRefineRowsPrompt,
   type ColumnSpec,
   DEFAULT_CATEGORIES,
   DEFAULT_COLUMNS,
   type DocumentKind,
   isStatementNoiseRow,
+  type PromptProfileId,
+  resolvePromptProfile,
   toBudgetRow,
 } from "./schema.js";
 
 const MAX_ATTEMPTS = 2; // initial request + 1 retry
 const MAX_IMAGE_DIM = 1600;
+
+export type LlmProgress =
+  | { type: "log"; text: string }
+  | {
+      type: "stream";
+      passLabel: string;
+      page: number;
+      totalPages: number;
+      tokens: number;
+      tokPerSec: number;
+      preview: string;
+    };
+
+export interface LlmClientOptions {
+  columns?: ColumnSpec[];
+  categories?: string[];
+  promptProfile?: PromptProfileId;
+  personalRules?: string[];
+  customPromptNote?: string;
+}
 
 export function mimeTypeForPath(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -32,11 +55,6 @@ export function mimeTypeForPath(filePath: string): string {
   }
 }
 
-/**
- * Normalizes any image file or rendered PDF page buffer into a clean, baseline
- * RGB JPEG data URL (white background, max 1600px) so `llama-server` (`stb_image`)
- * always decodes it reliably — including `.webp`, transparent PNGs, and PDFs.
- */
 export async function encodeNormalizedJpegDataUrl(
   input: string | Buffer,
 ): Promise<string> {
@@ -65,17 +83,6 @@ export function stripCodeFences(raw: string): string {
   return match ? match[1].trim() : trimmed;
 }
 
-export type LlmProgress =
-  | { type: "log"; text: string }
-  | {
-      type: "stream";
-      page: number;
-      totalPages: number;
-      tokens: number;
-      tokPerSec: number;
-      preview: string;
-    };
-
 export function parseExtractedContent(
   content: string,
   sourceFile: string,
@@ -89,7 +96,7 @@ export function parseExtractedContent(
     throw new Error("model JSON is missing 'rows' array");
   }
 
-  const rows = extracted.rows.map((item) =>
+  let rows = extracted.rows.map((item) =>
     toBudgetRow(
       (item ?? {}) as Record<string, unknown>,
       sourceFile,
@@ -98,9 +105,11 @@ export function parseExtractedContent(
     ),
   );
 
-  return documentKind === "statement"
-    ? rows.filter((r) => !isStatementNoiseRow(r))
-    : rows;
+  if (documentKind === "statement") {
+    rows = rows.filter((r) => !isStatementNoiseRow(r));
+  }
+
+  return rows;
 }
 
 export function parseCompletionBody(
@@ -133,116 +142,301 @@ export class LlmClient {
   private readonly model: string;
   private readonly columns: ColumnSpec[];
   private readonly categories: string[];
+  private readonly promptProfile: PromptProfileId;
+  private readonly personalRules: string[];
+  private readonly customPromptNote: string;
 
-  constructor(
-    baseUrl: string,
-    model: string,
-    columns: ColumnSpec[] = DEFAULT_COLUMNS,
-    categories: string[] = DEFAULT_CATEGORIES,
-  ) {
+  constructor(baseUrl: string, model: string, options: LlmClientOptions = {}) {
     this.endpoint = `${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
     this.model = model;
-    this.columns = columns;
-    this.categories = categories;
+    this.columns = options.columns ?? DEFAULT_COLUMNS;
+    this.categories = options.categories ?? DEFAULT_CATEGORIES;
+    this.promptProfile = options.promptProfile ?? "auto";
+    this.personalRules = options.personalRules ?? [];
+    this.customPromptNote = options.customPromptNote ?? "";
   }
 
-  async extractRows(
-    filePath: string,
+  /**
+   * Pass 1 (Vision OCR): transcribes an image or scanned PDF page into verbatim plain text/Markdown.
+   */
+  async transcribeImage(
+    dataUrl: string,
+    page: number,
+    totalPages: number,
     signal?: AbortSignal,
     onProgress?: (update: LlmProgress) => void,
-    selectedPages?: number[],
-  ): Promise<BudgetRow[]> {
-    const sourceFile = path.basename(filePath);
-    const pdf = isPdfFile(filePath);
-    const documentKind: DocumentKind = pdf ? "statement" : "receipt";
-    const pagesToScan: Array<{ pageNumber: number; dataUrl: string }> = [];
+  ): Promise<{ text: string; tokens: number }> {
+    const ocrPrompt = buildPass1OcrPrompt({
+      paddlePrefix: this.model.toLowerCase().includes("paddleocr"),
+    });
 
-    if (pdf) {
-      const pageDesc =
-        selectedPages && selectedPages.length > 0
-          ? `pages [${selectedPages.join(",")}]`
-          : "all pages";
-      onProgress?.({
-        type: "log",
-        text: `Rendering PDF (${pageDesc}) for ${sourceFile}...`,
-      });
-      const rendered = renderPdfPagesToPng(filePath, 150, selectedPages);
-      onProgress?.({
-        type: "log",
-        text: `${sourceFile}: ${rendered.length} page(s) rendered; normalizing to JPEG...`,
-      });
-      for (const item of rendered) {
-        pagesToScan.push({
-          pageNumber: item.pageNumber,
-          dataUrl: await encodeNormalizedJpegDataUrl(item.buffer),
-        });
-      }
-    } else {
-      onProgress?.({
-        type: "log",
-        text: `Encoding ${sourceFile} to normalized JPEG...`,
-      });
-      pagesToScan.push({
-        pageNumber: 1,
-        dataUrl: await encodeNormalizedJpegDataUrl(filePath),
-      });
-    }
-
-    const totalPages = pagesToScan.length;
-    const allRows: BudgetRow[] = [];
-    for (let i = 0; i < totalPages; i++) {
-      const { pageNumber, dataUrl } = pagesToScan[i];
-      const kb = Math.round((dataUrl.length * 3) / 4 / 1024);
-      onProgress?.({
-        type: "log",
-        text: `Scanning ${sourceFile} (${pdf ? `page ${pageNumber} (${i + 1}/${totalPages}), ` : ""}${kb} KB, ${documentKind} mode)...`,
-      });
-
-      const pageStart = Date.now();
-      const { rows, tokens } = await this.extractSingleDataUrl(
-        dataUrl,
-        sourceFile,
-        documentKind,
-        pageNumber,
-        totalPages,
-        signal,
-        onProgress,
-      );
-      const secs = Math.max(0.1, (Date.now() - pageStart) / 1000);
-      const tps = (tokens / secs).toFixed(1);
-      onProgress?.({
-        type: "log",
-        text: `${sourceFile}${pdf ? ` p${pageNumber}` : ""}: ${rows.length} row(s) in ${secs.toFixed(1)}s (${tokens} tok, ${tps} tok/s)`,
-      });
-      allRows.push(...rows);
-    }
-    return allRows;
+    return this.runWithRetry(
+      () =>
+        this.streamChatCompletion(
+          {
+            model: this.model,
+            temperature: 0.0,
+            stream: true,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "image_url", image_url: { url: dataUrl } },
+                  { type: "text", text: ocrPrompt },
+                ],
+              },
+            ],
+          },
+          "Pass 1 OCR",
+          page,
+          totalPages,
+          signal,
+          onProgress,
+        ),
+      signal,
+      onProgress,
+    );
   }
 
-  private async extractSingleDataUrl(
-    dataUrl: string,
+  /**
+   * Pass 2 (Text-Only Interpreter / Fixup, e.g. Qwen3.5 4B Q4_K_M):
+   * converts raw PDF text or Pass 1 OCR transcription into strict structured JSON rows.
+   */
+  async structureFromText(
+    rawText: string,
     sourceFile: string,
-    documentKind: DocumentKind,
+    isPdf: boolean,
     page: number,
     totalPages: number,
     signal?: AbortSignal,
     onProgress?: (update: LlmProgress) => void,
   ): Promise<{ rows: BudgetRow[]; tokens: number }> {
+    const profile = resolvePromptProfile(this.promptProfile, isPdf, rawText);
+    const documentKind: DocumentKind =
+      profile === "credit_card" || profile === "bank_account"
+        ? "statement"
+        : "receipt";
+
+    const promptText = buildExtractionPrompt(this.columns, this.categories, {
+      profile,
+      inputMode: "text",
+      personalRules: this.personalRules,
+      customNote: this.customPromptNote,
+    });
+    const schema = buildJsonSchema(this.columns, this.categories);
+
+    return this.runWithRetry(
+      async () => {
+        const { text, tokens } = await this.streamChatCompletion(
+          {
+            model: this.model,
+            temperature: 0.0,
+            stream: true,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              {
+                role: "user",
+                content: `${promptText}\n\n--- DOCUMENT PAGE ${page} TEXT ---\n${rawText}`,
+              },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "budget_rows",
+                strict: true,
+                schema,
+              },
+            },
+          },
+          "Pass 2 Refine",
+          page,
+          totalPages,
+          signal,
+          onProgress,
+        );
+
+        return {
+          rows: parseExtractedContent(
+            text,
+            sourceFile,
+            this.columns,
+            this.categories,
+            documentKind,
+          ),
+          tokens,
+        };
+      },
+      signal,
+      onProgress,
+    );
+  }
+
+  /**
+   * Single-pass fallback (when Pass 2 refine model is set to "none"):
+   * extracts structured JSON directly from an image.
+   */
+  async structureFromImage(
+    dataUrl: string,
+    sourceFile: string,
+    isPdf: boolean,
+    page: number,
+    totalPages: number,
+    signal?: AbortSignal,
+    onProgress?: (update: LlmProgress) => void,
+  ): Promise<{ rows: BudgetRow[]; tokens: number }> {
+    const profile = resolvePromptProfile(this.promptProfile, isPdf);
+    const documentKind: DocumentKind =
+      profile === "credit_card" || profile === "bank_account"
+        ? "statement"
+        : "receipt";
+
+    const promptText = buildExtractionPrompt(this.columns, this.categories, {
+      paddlePrefix: this.model.toLowerCase().includes("paddleocr"),
+      profile,
+      inputMode: "image",
+      personalRules: this.personalRules,
+      customNote: this.customPromptNote,
+    });
+    const schema = buildJsonSchema(this.columns, this.categories);
+
+    return this.runWithRetry(
+      async () => {
+        const { text, tokens } = await this.streamChatCompletion(
+          {
+            model: this.model,
+            temperature: 0.0,
+            stream: true,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "image_url", image_url: { url: dataUrl } },
+                  { type: "text", text: promptText },
+                ],
+              },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "budget_rows",
+                strict: true,
+                schema,
+              },
+            },
+          },
+          "Single-Pass OCR",
+          page,
+          totalPages,
+          signal,
+          onProgress,
+        );
+
+        return {
+          rows: parseExtractedContent(
+            text,
+            sourceFile,
+            this.columns,
+            this.categories,
+            documentKind,
+          ),
+          tokens,
+        };
+      },
+      signal,
+      onProgress,
+    );
+  }
+
+  /**
+   * On-demand Refine / Enrich: cleans merchant names, improves categories, enriches
+   * optional columns, and strips boilerplate from existing Review rows.
+   */
+  async refineExtractedRows(
+    rows: BudgetRow[],
+    sourceFile: string,
+    chunkIndex: number,
+    totalChunks: number,
+    signal?: AbortSignal,
+    onProgress?: (update: LlmProgress) => void,
+  ): Promise<{ rows: BudgetRow[]; tokens: number }> {
+    const promptText = buildRefineRowsPrompt(
+      this.columns,
+      this.categories,
+      this.personalRules,
+    );
+    const schema = buildJsonSchema(this.columns, this.categories);
+
+    const inputPayload = rows.map((r) => {
+      const copy: Record<string, unknown> = {
+        raw_ocr: r._raw_ocr ?? String(r.merchant ?? ""),
+      };
+      for (const [k, v] of Object.entries(r)) {
+        if (k === "source_file" || k === "_raw_ocr") continue;
+        copy[k] = v;
+      }
+      return copy;
+    });
+
+    return this.runWithRetry(
+      async () => {
+        const { text, tokens } = await this.streamChatCompletion(
+          {
+            model: this.model,
+            temperature: 0.0,
+            stream: true,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              {
+                role: "user",
+                content: `${promptText}\n\n--- EXTRACTED ROWS TO REFINE ---\n${JSON.stringify({ rows: inputPayload })}`,
+              },
+            ],
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "budget_rows",
+                strict: true,
+                schema,
+              },
+            },
+          },
+          "Refine/Enrich",
+          chunkIndex,
+          totalChunks,
+          signal,
+          onProgress,
+        );
+
+        return {
+          rows: parseExtractedContent(
+            text,
+            sourceFile,
+            this.columns,
+            this.categories,
+            "statement",
+          ),
+          tokens,
+        };
+      },
+      signal,
+      onProgress,
+    );
+  }
+
+  private async runWithRetry<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    onProgress?: (update: LlmProgress) => void,
+  ): Promise<T> {
     let lastError: Error | null = null;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (signal?.aborted) {
         throw new Error("cancelled");
       }
       try {
-        return await this.requestOnce(
-          dataUrl,
-          sourceFile,
-          documentKind,
-          page,
-          totalPages,
-          signal,
-          onProgress,
-        );
+        return await fn();
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
         if (attempt < MAX_ATTEMPTS && !signal?.aborted) {
@@ -254,54 +448,17 @@ export class LlmClient {
         }
       }
     }
-
-    throw lastError ?? new Error("extraction failed");
+    throw lastError ?? new Error("request failed");
   }
 
-  private async requestOnce(
-    dataUrl: string,
-    sourceFile: string,
-    documentKind: DocumentKind,
+  private async streamChatCompletion(
+    payload: Record<string, unknown>,
+    passLabel: string,
     page: number,
     totalPages: number,
     signal?: AbortSignal,
     onProgress?: (update: LlmProgress) => void,
-  ): Promise<{ rows: BudgetRow[]; tokens: number }> {
-    const promptText = buildExtractionPrompt(this.columns, this.categories, {
-      paddlePrefix: this.model.toLowerCase().includes("paddleocr"),
-      documentKind,
-    });
-    const schema = buildJsonSchema(this.columns, this.categories);
-
-    const payload = {
-      model: this.model,
-      temperature: 0.0,
-      stream: true,
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "image_url",
-              image_url: { url: dataUrl },
-            },
-            {
-              type: "text",
-              text: promptText,
-            },
-          ],
-        },
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "budget_rows",
-          strict: true,
-          schema,
-        },
-      },
-    };
-
+  ): Promise<{ text: string; tokens: number }> {
     const timeoutSignal = AbortSignal.timeout(180_000);
     const combinedSignal = signal
       ? AbortSignal.any([signal, timeoutSignal])
@@ -324,16 +481,14 @@ export class LlmClient {
     const contentType = response.headers.get("content-type") ?? "";
     if (!contentType.includes("text/event-stream") || !response.body) {
       const bodyText = await response.text();
-      return {
-        rows: parseCompletionBody(
-          bodyText,
-          sourceFile,
-          this.columns,
-          this.categories,
-          documentKind,
-        ),
-        tokens: 0,
+      const parsed = JSON.parse(bodyText) as {
+        choices?: Array<{ message?: { content?: string | null } }>;
       };
+      const content = parsed.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new Error("model returned an empty response");
+      }
+      return { text: content, tokens: 0 };
     }
 
     const reader = response.body.getReader();
@@ -370,21 +525,19 @@ export class LlmClient {
             if (onProgress && now - lastEmit >= 120) {
               lastEmit = now;
               const secs = Math.max(0.05, (now - streamStart) / 1000);
-              const compactTail = fullContent
-                .replace(/\s+/g, " ")
-                .slice(-90);
               onProgress({
                 type: "stream",
+                passLabel,
                 page,
                 totalPages,
                 tokens,
                 tokPerSec: tokens / secs,
-                preview: compactTail,
+                preview: fullContent.replace(/\s+/g, " ").slice(-90),
               });
             }
           }
         } catch {
-          // Ignore non-JSON SSE keepalive lines
+          // Ignore non-JSON SSE lines
         }
       }
     }
@@ -397,6 +550,7 @@ export class LlmClient {
       const secs = Math.max(0.05, (Date.now() - streamStart) / 1000);
       onProgress({
         type: "stream",
+        passLabel,
         page,
         totalPages,
         tokens,
@@ -405,15 +559,6 @@ export class LlmClient {
       });
     }
 
-    return {
-      rows: parseExtractedContent(
-        fullContent,
-        sourceFile,
-        this.columns,
-        this.categories,
-        documentKind,
-      ),
-      tokens,
-    };
+    return { text: fullContent, tokens };
   }
 }

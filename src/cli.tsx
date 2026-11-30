@@ -24,7 +24,9 @@ program
   .option("-o, --output <path>", "Output CSV file path")
   .option("--cache <path>", "Checkpoint cache path")
   .option("--port <number>", "Port for on-demand llama-server")
-  .option("--model <repo>", "HuggingFace GGUF model for llama-server -hf")
+  .option("--model <repo>", "Pass 1 Vision/OCR HuggingFace GGUF or local path")
+  .option("--refine-model <repo>", "Pass 2 Text Refine/Enrich GGUF")
+  .option("--no-refine", "Skip automatic Pass 2 Refine/Enrich (single-pass mode)")
   .option("--server-bin <path>", "Path to llama-server executable")
   .option("--fresh", "Ignore checkpoint cache and re-run OCR", false)
   .action((target: string | undefined, opts) => {
@@ -89,6 +91,11 @@ program
         useCache: settings.useCache,
         columns: settings.columns,
         categories: settings.categories,
+        enableRefine: settings.enableRefine,
+        refineModel: settings.refineModel,
+        promptProfile: settings.promptProfile,
+        personalRules: settings.personalRules,
+        customPromptNote: settings.customPromptNote,
         pdfPages,
         serverConfig: {
           binary: settings.serverBin,
@@ -100,10 +107,10 @@ program
       (ev) => {
         switch (ev.type) {
           case "server_starting":
-            console.error("Starting on-demand llama-server...");
+            console.error(`Starting ${ev.passLabel} (${ev.model})...`);
             break;
           case "server_ready":
-            console.error("llama-server is healthy and ready.");
+            console.error(`${ev.passLabel} is healthy and ready.`);
             break;
           case "processing_file":
             console.error(`[${ev.index + 1}/${ev.total}] Processing ${ev.filename}...`);
@@ -216,6 +223,11 @@ function mergeCliSettings(
   return {
     ...base,
     model: typeof opts.model === "string" ? opts.model : base.model,
+    enableRefine: opts.refine === false ? false : base.enableRefine,
+    refineModel:
+      typeof opts.refineModel === "string"
+        ? opts.refineModel
+        : base.refineModel,
     port:
       typeof opts.port === "string" && Number.isInteger(Number(opts.port))
         ? Number(opts.port)

@@ -5,6 +5,8 @@ import { parsePageSpec } from "./pdf.js";
 import {
   buildExtractionPrompt,
   buildJsonSchema,
+  buildPass1OcrPrompt,
+  buildRefineRowsPrompt,
   DEFAULT_COLUMNS,
   isValidIsoDate,
   newManualRow,
@@ -62,7 +64,7 @@ test("parses completion JSON wrapped in markdown code fences", () => {
   assert.equal(rows[0].amount, 6.75);
 });
 
-test("dynamic columns and categories alter both prompt and JSON schema", () => {
+test("dynamic columns, categories, and personal rules alter prompt and JSON schema", () => {
   const customCategories = ["Coffee", "Rent"];
   const customColumns = [
     ...DEFAULT_COLUMNS.filter((c) => c.enabled),
@@ -75,12 +77,20 @@ test("dynamic columns and categories alter both prompt and JSON schema", () => {
     },
   ];
 
-  const prompt = buildExtractionPrompt(customColumns, customCategories);
+  const prompt = buildExtractionPrompt(customColumns, customCategories, {
+    profile: "credit_card",
+    inputMode: "text",
+    personalRules: ["Default currency is MYR."],
+  });
+  assert.match(prompt, /credit card statement/i);
   assert.match(prompt, /\[Coffee, Rent\]/);
   assert.match(prompt, /`fund`: Wallet or card used/);
+  assert.match(prompt, /Default currency is MYR\./);
 
   const schema = buildJsonSchema(customColumns, customCategories) as {
-    properties: { rows: { items: { properties: Record<string, any>; required: string[] } } };
+    properties: {
+      rows: { items: { properties: Record<string, any>; required: string[] } };
+    };
   };
   assert.deepEqual(
     schema.properties.rows.items.properties.category.enum,
@@ -88,12 +98,14 @@ test("dynamic columns and categories alter both prompt and JSON schema", () => {
   );
   assert.ok(schema.properties.rows.items.required.includes("fund"));
 
-  const stmtPrompt = buildExtractionPrompt(customColumns, customCategories, {
-    documentKind: "statement",
-  });
-  assert.match(stmtPrompt, /bank\/credit card statement/i);
-  assert.match(stmtPrompt, /NEVER extract the running Balance column/i);
-  assert.match(stmtPrompt, /\[Coffee, Rent\]/);
+  assert.equal(buildPass1OcrPrompt({ paddlePrefix: true }), "OCR:");
+  assert.match(buildPass1OcrPrompt(), /Transcribe ALL visible text/i);
+
+  const refinePrompt = buildRefineRowsPrompt(customColumns, customCategories, [
+    "Default currency is MYR.",
+  ]);
+  assert.match(refinePrompt, /Clean and enrich/i);
+  assert.match(refinePrompt, /\[Coffee, Rent\]/);
 });
 
 test("coerces bad dates gracefully instead of failing extraction", () => {
@@ -151,7 +163,13 @@ test("filters out statement balance boilerplate and keeps _raw_ocr for reference
     ],
   });
 
-  const rows = parseCompletionBody(body, "stmt.pdf", undefined, undefined, "statement");
+  const rows = parseCompletionBody(
+    body,
+    "stmt.pdf",
+    undefined,
+    undefined,
+    "statement",
+  );
   assert.equal(rows.length, 1);
   assert.equal(rows[0].merchant, "Shell Petrol");
   assert.equal(rows[0]._raw_ocr, "SHELL-RADZI SAN BAYAN LEPAS");

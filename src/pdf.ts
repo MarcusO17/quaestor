@@ -63,6 +63,41 @@ function renderPage(
 }
 
 /**
+ * Extracts selectable text from specific 1-based pages (or all pages if omitted)
+ * using MuPDF. Digital bank-statement PDFs return clean text in ~5ms with 0 VRAM.
+ */
+export function extractPdfPagesText(
+  pdfPath: string,
+  selectedPages?: number[],
+): Array<{ pageNumber: number; text: string }> {
+  const fileData = fs.readFileSync(pdfPath);
+  const doc = mupdf.Document.openDocument(fileData, "application/pdf");
+  try {
+    const total = doc.countPages();
+    const targetPages =
+      selectedPages && selectedPages.length > 0
+        ? selectedPages.filter((p) => p >= 1 && p <= total)
+        : Array.from({ length: total }, (_, i) => i + 1);
+
+    return targetPages.map((pageNumber) => {
+      const page = doc.loadPage(pageNumber - 1);
+      try {
+        const st = page.toStructuredText("preserve-whitespace");
+        try {
+          return { pageNumber, text: st.asText().trim() };
+        } finally {
+          st.destroy();
+        }
+      } finally {
+        page.destroy();
+      }
+    });
+  } finally {
+    doc.destroy();
+  }
+}
+
+/**
  * Renders selected 1-based pages (or all pages if omitted) of a PDF file into PNG buffers.
  */
 export function renderPdfPagesToPng(

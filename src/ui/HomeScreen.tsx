@@ -116,6 +116,9 @@ export function HomeScreen({
   const modelDisplay = settings.model.toLowerCase().endsWith(".gguf")
     ? path.basename(settings.model)
     : settings.model;
+  const refineDisplay = settings.refineModel.toLowerCase().endsWith(".gguf")
+    ? path.basename(settings.refineModel)
+    : settings.refineModel;
 
   const llmBadgeColor =
     llmStatus === "ready"
@@ -162,10 +165,21 @@ export function HomeScreen({
             </Text>
           </Text>
           <Text>
-            <Text color={THEME.cyan}>◈ Model  </Text>
+            <Text color={THEME.cyan}>◈ Pass 1 </Text>
             <Text color={THEME.amber}>{modelDisplay}</Text>
+            <Text color={THEME.muted}> (Vision/OCR)</Text>
             <Text> </Text>
             <Text color={llmBadgeColor}>{llmBadgeText}</Text>
+          </Text>
+          <Text>
+            <Text color={THEME.cyan}>◈ Pass 2 </Text>
+            <Text color={settings.enableRefine ? THEME.emerald : THEME.muted}>
+              {refineDisplay}
+            </Text>
+            <Text> </Text>
+            <Text color={settings.enableRefine ? THEME.emerald : THEME.amber}>
+              {settings.enableRefine ? "[Auto ON]" : "[Manual/OFF]"}
+            </Text>
           </Text>
           <Text>
             <Text color={THEME.cyan}>◈ Server </Text>

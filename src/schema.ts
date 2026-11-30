@@ -1,4 +1,21 @@
 export type ColumnType = "date" | "string" | "category" | "number";
+export type PromptProfileId =
+  | "auto"
+  | "receipt"
+  | "credit_card"
+  | "bank_account"
+  | "custom";
+
+export const PROMPT_PROFILES: ReadonlyArray<{
+  id: PromptProfileId;
+  label: string;
+}> = [
+  { id: "auto", label: "Auto-detect" },
+  { id: "credit_card", label: "Credit Card Statement" },
+  { id: "bank_account", label: "Bank / E-Wallet Statement" },
+  { id: "receipt", label: "Single Receipt Photo" },
+  { id: "custom", label: "Custom" },
+];
 
 export interface ColumnSpec {
   key: string;
@@ -158,37 +175,166 @@ export function buildJsonSchema(
 
 export type DocumentKind = "receipt" | "statement";
 
+export function resolvePromptProfile(
+  configured: PromptProfileId,
+  isPdf: boolean,
+  rawText?: string,
+): Exclude<PromptProfileId, "auto"> {
+  if (configured !== "auto") {
+    return configured;
+  }
+  if (!isPdf) {
+    return "receipt";
+  }
+  if (
+    rawText &&
+    /credit\s*card|previous\s+balance|new\s+balance|minimum\s+payment|credit\s+limit|cash\s+rebate|statement\s+date/i.test(
+      rawText,
+    )
+  ) {
+    return "credit_card";
+  }
+  return "bank_account";
+}
+
+export interface PromptBuildOptions {
+  paddlePrefix?: boolean;
+  documentKind?: DocumentKind;
+  profile?: Exclude<PromptProfileId, "auto">;
+  inputMode?: "image" | "text";
+  personalRules?: string[];
+  customNote?: string;
+}
+
 /**
- * Dynamically builds the extraction prompt from the user's enabled columns and categories.
- * Automatically adapts rules for single receipts/photos vs multi-row PDF bank statements.
+ * Pass 1 prompt: pure verbatim OCR transcription to plain Markdown/text (no JSON grammar).
+ */
+export function buildPass1OcrPrompt(options?: { paddlePrefix?: boolean }): string {
+  if (options?.paddlePrefix) {
+    return "OCR:";
+  }
+  return [
+    "Transcribe ALL visible text from this receipt or statement page verbatim in natural reading order as clean plain text / Markdown.",
+    "Include statement headers/dates, every transaction row (date, full merchant description, debit/credit amounts), totals, and currency symbols.",
+    "Do NOT summarize, do NOT categorize, and do NOT omit any rows or numbers.",
+  ].join("\n");
+}
+
+/**
+ * On-demand Refine / Enrich prompt: takes already-extracted rows (with raw_ocr)
+ * and cleans merchant names, improves categories, enriches optional columns, and drops boilerplate.
+ */
+export function buildRefineRowsPrompt(
+  columns: ColumnSpec[] = DEFAULT_COLUMNS,
+  categories: string[] = DEFAULT_CATEGORIES,
+  personalRules: string[] = [],
+): string {
+  const enabled = activeColumns(columns);
+  const safeCategories = categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+
+  const lines: string[] = [
+    "You are a financial data cleaner and enricher. Clean, normalize, and enrich the provided extracted transaction rows into JSON matching the required schema.",
+    "",
+    "Rules:",
+    '1. DROP any non-transaction/boilerplate rows: "YOUR PREVIOUS BALANCE", "YOUR NEW BALANCE", opening/closing balances, Balance B/F or C/F, Cash Rebate, card repayment/RPP credit lines, totals, subtotals, or 0.00 summary lines.',
+    "2. NEVER invent or alter real transaction amounts—preserve exact amounts.",
+    "3. Preserve each row's `raw_ocr` text verbatim for human reference.",
+  ];
+
+  let ruleNum = 4;
+  for (const col of enabled) {
+    if (col.type === "category") {
+      lines.push(
+        `${ruleNum}. \`${col.key}\`: Re-classify accurately using ONLY this list: [${safeCategories.join(", ")}]. Do NOT default everything to Bills—classify restaurants/cafes -> Food, petrol/parking/Grab/tolls -> Transport, TNB/water/telco -> Utilities, supermarkets -> Groceries, retail/malls -> Shopping, pharmacy/clinic -> Health, insurance/subscriptions -> Bills.`,
+      );
+    } else if (col.key === "merchant") {
+      lines.push(
+        `${ruleNum}. \`merchant\`: Clean and enrich into a clear, readable merchant name using \`raw_ocr\` (e.g. "SHELL-RADZI SAN BAYAN" -> "Shell Petrol", "TNB-(RPS) 22041..." -> "TNB Electricity", "MCDONALDS-DESA U" -> "McDonald's", "MTRUSTEE BERHAD - QUEE" -> "Queensbay Mall Parking"). Strip reference numbers, terminal IDs, city/state codes, and Sdn Bhd / LLC suffixes.`,
+      );
+    } else {
+      lines.push(`${ruleNum}. \`${col.key}\`: ${col.description}`);
+    }
+    ruleNum++;
+  }
+
+  const cleanedRules = personalRules.map((r) => r.trim()).filter(Boolean);
+  if (cleanedRules.length > 0) {
+    lines.push("", "Personal Rules:");
+    for (const rule of cleanedRules) {
+      lines.push(`- ${rule}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Return valid JSON only with top-level key `rows`. No explanations or markdown fences.",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Dynamically builds the structured extraction prompt from the user's enabled columns,
+ * categories, prompt profile, and personal rules.
  */
 export function buildExtractionPrompt(
   columns: ColumnSpec[] = DEFAULT_COLUMNS,
   categories: string[] = DEFAULT_CATEGORIES,
-  options?: { paddlePrefix?: boolean; documentKind?: DocumentKind },
+  options?: PromptBuildOptions,
 ): string {
   const enabled = activeColumns(columns);
   const safeCategories = categories.length > 0 ? categories : DEFAULT_CATEGORIES;
-  const isStatement = options?.documentKind === "statement";
-  const prefix = options?.paddlePrefix ? "OCR:" : "";
+  const profile: Exclude<PromptProfileId, "auto"> =
+    options?.profile ??
+    (options?.documentKind === "statement" ? "credit_card" : "receipt");
+  const isStatement = profile === "credit_card" || profile === "bank_account";
+  const isText = options?.inputMode === "text";
+  const prefix = options?.paddlePrefix && !isText ? "OCR:" : "";
+  const sourceNoun = isText ? "extracted text" : "image";
 
-  const lines: string[] = isStatement
-    ? [
-        `${prefix}You are a strict bank/credit card statement data extractor. Extract EVERY real posted transaction row from this statement page into JSON matching the required schema.`,
-        "",
-        "Rules:",
-        "1. Extract one entry per posted transaction row in reading order. Merge multi-line wrapped descriptions into a single transaction.",
-        '2. STRICTLY SKIP all non-transaction/summary lines: "YOUR PREVIOUS BALANCE", "YOUR NEW BALANCE", "PREVIOUS BALANCE", "NEW BALANCE", "OPENING BALANCE", "CLOSING BALANCE", "BALANCE B/F", "BALANCE C/F", "TOTAL DEBIT", "TOTAL CREDIT", "SUBTOTAL", "CREDIT LIMIT", "MINIMUM PAYMENT", "CASH REBATE", "PAYMENT THANK YOU", zero-amount (0.00) summary lines, headers, and footers. If a page has no real transactions, return {"rows": []}.',
-        "3. NEVER extract the running Balance column as `amount`—extract ONLY the transaction's Debit/Spend amount.",
-        "4. `raw_ocr`: Copy the exact raw transaction line text as printed on the statement (for human reference only; will NOT be exported to CSV).",
-      ]
-    : [
-        `${prefix}You are a strict financial data extractor. Convert the provided receipt or table image into JSON matching the required schema.`,
-        "",
-        "Rules:",
-        "1. Extract one entry per transaction (or per line item if it is a multi-row table). For a single receipt, extract only the final grand total paid (after tax, service charge, and rounding)—do not list individual sub-items unless the input is a multi-transaction statement.",
-        "2. `raw_ocr`: Copy the exact raw store/item text as printed on the receipt (for human reference only; will NOT be exported to CSV).",
-      ];
+  let intro: string;
+  const lines: string[] = [];
+
+  if (profile === "credit_card") {
+    intro = `${prefix}You are a strict credit card statement extractor. Extract EVERY real posted spending transaction from this statement page ${sourceNoun} into JSON matching the required schema.`;
+    lines.push(
+      intro,
+      "",
+      "Rules:",
+      "1. Extract one entry per posted transaction row in reading order. Merge multi-line wrapped descriptions into a single transaction.",
+      '2. STRICTLY SKIP all non-spend/summary lines: "YOUR PREVIOUS BALANCE", "YOUR NEW BALANCE", "PREVIOUS BALANCE", "NEW BALANCE", "OPENING BALANCE", "CLOSING BALANCE", "BALANCE B/F", "BALANCE C/F", "TOTAL", "SUBTOTAL", "CREDIT LIMIT", "MINIMUM PAYMENT", "CASH REBATE", "PAYMENT THANK YOU", card repayment/RPP credit lines, zero-amount (0.00) summary lines, headers, and footers. If a page has no real transactions, return {"rows": []}.',
+      "3. NEVER extract the running Balance column as `amount`—extract ONLY the transaction's spend/debit amount.",
+      "4. `raw_ocr`: Copy the exact raw transaction description text as printed on the statement (kept for reference only; NOT exported to CSV).",
+    );
+  } else if (profile === "bank_account") {
+    intro = `${prefix}You are a strict bank/e-wallet statement extractor. Extract EVERY real posted transaction row from this statement page ${sourceNoun} into JSON matching the required schema.`;
+    lines.push(
+      intro,
+      "",
+      "Rules:",
+      "1. Extract one entry per posted transaction row in reading order. Merge multi-line DuitNow QR / FPX / IBG / POS Debit descriptions + payee names into one transaction.",
+      '2. STRICTLY SKIP non-transaction lines: Opening/Closing Balance, Balance B/F or C/F, Total Debit/Credit summaries, zero-amount summary rows, headers, and footers. If a page has no transactions, return {"rows": []}.',
+      "3. NEVER extract the running Balance column as `amount`—extract ONLY the transaction's Debit/Withdrawal or Credit amount.",
+      "4. `raw_ocr`: Copy the exact raw transaction line text as printed (kept for reference only; NOT exported to CSV).",
+    );
+  } else if (profile === "custom") {
+    intro = `${prefix}You are a strict financial data extractor. Convert the provided document ${sourceNoun} into JSON matching the required schema.`;
+    lines.push(
+      intro,
+      "",
+      "Rules:",
+      "1. Extract every valid transaction row accurately without inventing values. If no transactions exist, return {\"rows\": []}.",
+      "2. `raw_ocr`: Copy the exact raw text for each transaction as printed (kept for reference only; NOT exported to CSV).",
+    );
+  } else {
+    intro = `${prefix}You are a strict financial data extractor. Convert the provided receipt or table ${sourceNoun} into JSON matching the required schema.`;
+    lines.push(
+      intro,
+      "",
+      "Rules:",
+      "1. Extract one entry per transaction (or per line item if it is a multi-row table). For a single receipt, extract only the final grand total paid (after tax, service charge, and rounding)—do not list individual sub-items unless the input is a multi-transaction statement.",
+      "2. `raw_ocr`: Copy the exact raw store/item text as printed on the receipt (kept for reference only; NOT exported to CSV).",
+    );
+  }
 
   let ruleNum = isStatement ? 5 : 3;
   for (const col of enabled) {
@@ -214,8 +360,24 @@ export function buildExtractionPrompt(
     ruleNum++;
   }
 
+  if (options?.customNote && options.customNote.trim()) {
+    lines.push(`${ruleNum}. Custom instruction: ${options.customNote.trim()}`);
+    ruleNum++;
+  }
+
+  const personalRules = (options?.personalRules ?? [])
+    .map((r) => r.trim())
+    .filter(Boolean);
+  if (personalRules.length > 0) {
+    lines.push("", "Personal Rules:");
+    for (const rule of personalRules) {
+      lines.push(`- ${rule}`);
+    }
+  }
+
   lines.push(
-    `${ruleNum}. Return valid JSON only with top-level key \`rows\`. No explanations, commentary, or markdown fences.`,
+    "",
+    "Return valid JSON only with top-level key `rows`. No explanations, commentary, or markdown fences.",
   );
 
   return lines.join("\n");
