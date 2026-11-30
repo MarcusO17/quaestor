@@ -1,40 +1,41 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { BudgetRow } from "./schema.js";
+import {
+  activeColumns,
+  type BudgetRow,
+  type ColumnSpec,
+  DEFAULT_COLUMNS,
+} from "./schema.js";
 
 export const DEFAULT_CSV_PATH = "inbox.csv";
-export const DEFAULT_CACHE_PATH = ".photo2xl_cache.jsonl";
-
-const CSV_HEADER = "date,merchant,category,amount,source_file\n";
+export const DEFAULT_CACHE_PATH = ".quaestor_cache.jsonl";
 
 interface CheckpointEntry {
   source_file: string;
   rows: BudgetRow[];
 }
 
-function escapeCsvCell(value: string | number): string {
-  const str = String(value);
+function escapeCsvCell(value: string | number | undefined): string {
+  const str = value === undefined || value === null ? "" : String(value);
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
 }
 
-function formatCsvRow(row: BudgetRow): string {
-  return [
-    escapeCsvCell(row.date),
-    escapeCsvCell(row.merchant),
-    escapeCsvCell(row.category),
-    escapeCsvCell(row.amount),
-    escapeCsvCell(row.source_file),
-  ].join(",") + "\n";
+function formatCsvRow(row: BudgetRow, keys: string[]): string {
+  return `${keys.map((k) => escapeCsvCell(row[k])).join(",")}\n`;
 }
 
 /**
  * Appends `BudgetRow` records to `csvPath`.
  * Writes CSV headers only when the target file does not exist or has 0 bytes.
  */
-export function appendRows(csvPath: string, rows: BudgetRow[]): number {
+export function appendRows(
+  csvPath: string,
+  rows: BudgetRow[],
+  columns: ColumnSpec[] = DEFAULT_COLUMNS,
+): number {
   if (rows.length === 0) {
     return 0;
   }
@@ -49,9 +50,10 @@ export function appendRows(csvPath: string, rows: BudgetRow[]): number {
     isEmpty = fs.statSync(csvPath).size === 0;
   }
 
-  let payload = isEmpty ? CSV_HEADER : "";
+  const keys = [...activeColumns(columns).map((c) => c.key), "source_file"];
+  let payload = isEmpty ? `${keys.join(",")}\n` : "";
   for (const row of rows) {
-    payload += formatCsvRow(row);
+    payload += formatCsvRow(row, keys);
   }
 
   fs.appendFileSync(csvPath, payload, "utf8");

@@ -2,7 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import * as exporter from "./exporter.js";
 import { LlmClient } from "./llm.js";
-import type { BudgetRow } from "./schema.js";
+import {
+  type BudgetRow,
+  type ColumnSpec,
+  DEFAULT_CATEGORIES,
+  DEFAULT_COLUMNS,
+} from "./schema.js";
 import { LlamaServer, type ServerConfig } from "./server.js";
 
 export const SUPPORTED_EXTENSIONS = new Set([
@@ -12,6 +17,7 @@ export const SUPPORTED_EXTENSIONS = new Set([
   ".webp",
   ".gif",
   ".bmp",
+  ".pdf",
 ]);
 
 export type WorkerEvent =
@@ -19,6 +25,16 @@ export type WorkerEvent =
   | { type: "server_log"; line: string }
   | { type: "server_ready" }
   | { type: "processing_file"; index: number; total: number; filename: string }
+  | { type: "file_log"; filename: string; text: string }
+  | {
+      type: "stream_update";
+      filename: string;
+      page: number;
+      totalPages: number;
+      tokens: number;
+      tokPerSec: number;
+      preview: string;
+    }
   | {
       type: "file_succeeded";
       filename: string;
@@ -40,6 +56,10 @@ export interface BatchJob {
   cachePath: string;
   useCache: boolean;
   serverConfig: ServerConfig;
+  columns?: ColumnSpec[];
+  categories?: string[];
+  /** Optional 1-based page selection per PDF file (keyed by full path or basename). */
+  pdfPages?: Record<string, number[]>;
   /** Optional background-warmed server owned by the caller (not stopped on batch end). */
   sharedServer?: Promise<LlamaServer>;
 }
@@ -120,10 +140,16 @@ export async function runBatch(
 
       const filePath = job.files[idx];
       const filename = path.basename(filePath);
+      const selectedPages =
+        job.pdfPages?.[filePath] ?? job.pdfPages?.[filename];
+      const cacheKey =
+        selectedPages && selectedPages.length > 0
+          ? `${filename}#p${selectedPages.join(",")}`
+          : filename;
 
       onEvent({ type: "processing_file", index: idx, total, filename });
 
-      const cachedRows = cache.get(filename);
+      const cachedRows = cache.get(cacheKey);
       if (cachedRows) {
         succeeded++;
         onEvent({
@@ -148,7 +174,12 @@ export async function runBatch(
             );
             activeServer = ownedServer;
           }
-          client = new LlmClient(activeServer.baseUrl, job.serverConfig.model);
+          client = new LlmClient(
+            activeServer.baseUrl,
+            job.serverConfig.model,
+            job.columns ?? DEFAULT_COLUMNS,
+            job.categories ?? DEFAULT_CATEGORIES,
+          );
           onEvent({ type: "server_ready" });
         } catch (err) {
           if (signal?.aborted) {
@@ -169,8 +200,27 @@ export async function runBatch(
       }
 
       try {
-        const rows = await client!.extractRows(filePath, signal);
-        exporter.appendCache(job.cachePath, filename, rows);
+        const rows = await client!.extractRows(
+          filePath,
+          signal,
+          (update) => {
+            if (update.type === "log") {
+              onEvent({ type: "file_log", filename, text: update.text });
+            } else {
+              onEvent({
+                type: "stream_update",
+                filename,
+                page: update.page,
+                totalPages: update.totalPages,
+                tokens: update.tokens,
+                tokPerSec: update.tokPerSec,
+                preview: update.preview,
+              });
+            }
+          },
+          selectedPages,
+        );
+        exporter.appendCache(job.cachePath, cacheKey, rows);
         succeeded++;
         onEvent({
           type: "file_succeeded",

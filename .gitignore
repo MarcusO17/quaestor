@@ -1,5 +1,7 @@
 /node_modules
 /dist
 inbox.csv
+.quaestor_cache.jsonl
+.quaestor_settings.json
 .photo2xl_cache.jsonl
 .photo2xl_settings.json

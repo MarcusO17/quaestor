@@ -4,6 +4,7 @@ import path from "node:path";
 import { Command } from "commander";
 import { render } from "ink";
 import * as exporter from "./exporter.js";
+import { getPdfPageCount, isPdfFile, parsePageSpec } from "./pdf.js";
 import { type BudgetRow, newManualRow, todayIso } from "./schema.js";
 import { loadSettings, type UserSettings } from "./settings.js";
 import { App } from "./ui/App.js";
@@ -13,9 +14,9 @@ const savedSettings = loadSettings();
 const program = new Command();
 
 program
-  .name("photo2xl")
+  .name("quaestor")
   .description(
-    "Batch-convert receipt & table photos into inbox.csv for Excel Power Query, with instant manual entry.",
+    "Quaestor — Batch-convert receipt & table photos into inbox.csv for Excel Power Query, with instant manual entry.",
   )
   .version("0.1.0")
   .argument("[target]", "Target folder or image file (skips Home straight to Picker)")
@@ -45,7 +46,8 @@ program
 program
   .command("run [inputs...]")
   .description("Run headless batch OCR extraction and append directly to inbox.csv")
-  .action(async (inputs: string[]) => {
+  .option("--pages <spec>", "1-based PDF pages to scan (e.g. 2-4 or 1,3)")
+  .action(async (inputs: string[], cmdOpts: { pages?: string }) => {
     const opts = program.opts();
     const settings = mergeCliSettings(savedSettings, opts);
 
@@ -55,6 +57,19 @@ program
       console.error("No supported image files found.");
       process.exitCode = 0;
       return;
+    }
+
+    const pdfPages: Record<string, number[]> = {};
+    if (cmdOpts.pages) {
+      for (const f of files) {
+        if (isPdfFile(f)) {
+          const total = getPdfPageCount(f);
+          const parsed = parsePageSpec(cmdOpts.pages, total);
+          if (parsed.length > 0) {
+            pdfPages[f] = parsed;
+          }
+        }
+      }
     }
 
     console.error(`Processing ${files.length} image(s) with ${settings.model}...`);
@@ -72,6 +87,9 @@ program
         files,
         cachePath: settings.cachePath,
         useCache: settings.useCache,
+        columns: settings.columns,
+        categories: settings.categories,
+        pdfPages,
         serverConfig: {
           binary: settings.serverBin,
           model: settings.model,
@@ -89,6 +107,9 @@ program
             break;
           case "processing_file":
             console.error(`[${ev.index + 1}/${ev.total}] Processing ${ev.filename}...`);
+            break;
+          case "file_log":
+            console.error(`  ${ev.text}`);
             break;
           case "file_succeeded":
             console.error(
@@ -126,7 +147,11 @@ program
     if (extractedRows.length === 0) {
       console.error(`No rows extracted; ${settings.outputCsv} was not modified.`);
     } else {
-      const count = exporter.appendRows(settings.outputCsv, extractedRows);
+      const count = exporter.appendRows(
+        settings.outputCsv,
+        extractedRows,
+        settings.columns,
+      );
       console.log(`Appended ${count} row(s) to ${settings.outputCsv}.`);
     }
 
@@ -154,9 +179,9 @@ program
           cmdOpts.category,
           cmdOpts.amount,
         );
-        exporter.appendRows(settings.outputCsv, [row]);
+        exporter.appendRows(settings.outputCsv, [row], settings.columns);
         console.log(
-          `Appended manual entry: ${row.date} | ${row.merchant} | ${row.category} | ${row.amount.toFixed(2)} -> ${settings.outputCsv}`,
+          `Appended manual entry: ${row.date} | ${row.merchant} | ${row.category} | ${Number(row.amount).toFixed(2)} -> ${settings.outputCsv}`,
         );
       } catch (err) {
         console.error(
@@ -189,6 +214,7 @@ function mergeCliSettings(
   opts: Record<string, unknown>,
 ): UserSettings {
   return {
+    ...base,
     model: typeof opts.model === "string" ? opts.model : base.model,
     port:
       typeof opts.port === "string" && Number.isInteger(Number(opts.port))

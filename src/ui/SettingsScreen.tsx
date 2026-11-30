@@ -1,6 +1,18 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
-import { MODEL_PRESETS, type UserSettings } from "../settings.js";
+import {
+  buildExtractionPrompt,
+  type ColumnSpec,
+  type ColumnType,
+  DEFAULT_CATEGORIES,
+  DEFAULT_COLUMNS,
+} from "../schema.js";
+import {
+  listAllModelChoices,
+  type ModelChoice,
+  type UserSettings,
+} from "../settings.js";
+import { THEME } from "./theme.js";
 
 interface SettingsScreenProps {
   settings: UserSettings;
@@ -8,56 +20,117 @@ interface SettingsScreenProps {
   onSave: (next: UserSettings) => void;
 }
 
-const FIELDS = [
-  { key: "model", label: "Model (-hf repo)" },
+type SettingsTab = "general" | "categories" | "columns";
+const TABS: ReadonlyArray<{ id: SettingsTab; num: string; label: string }> = [
+  { id: "general", num: "1", label: "General & Model" },
+  { id: "categories", num: "2", label: "Categories" },
+  { id: "columns", num: "3", label: "Columns & Prompt" },
+];
+
+const GENERAL_FIELDS = [
+  { key: "model", label: "Model (←/→ or Ctrl+L)" },
   { key: "port", label: "Server Port" },
   { key: "serverBin", label: "llama-server Binary" },
   { key: "outputCsv", label: "Output CSV" },
   { key: "useCache", label: "Checkpoint Cache" },
 ] as const;
 
+const COLUMN_TYPES: ReadonlyArray<ColumnType> = [
+  "string",
+  "number",
+  "date",
+  "category",
+];
+
 export function SettingsScreen({
   settings,
   onCancel,
   onSave,
 }: SettingsScreenProps) {
+  const choices: ModelChoice[] = useMemo(() => listAllModelChoices(), []);
+
+  const [tab, setTab] = useState<SettingsTab>("general");
+
+  // General state
   const [model, setModel] = useState(settings.model);
   const [port, setPort] = useState(String(settings.port));
   const [serverBin, setServerBin] = useState(settings.serverBin);
   const [outputCsv, setOutputCsv] = useState(settings.outputCsv);
   const [useCache, setUseCache] = useState(settings.useCache);
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [generalIdx, setGeneralIdx] = useState(0);
+  const [pickingModel, setPickingModel] = useState(false);
+  const [modelPickerIdx, setModelPickerIdx] = useState(() => {
+    const idx = choices.findIndex((c) => c.id === settings.model);
+    return idx >= 0 ? idx : 0;
+  });
+
+  // Categories state
+  const [categories, setCategories] = useState<string[]>([
+    ...settings.categories,
+  ]);
+  const [catIdx, setCatIdx] = useState(0);
+  const [addingCat, setAddingCat] = useState(false);
+  const [newCatInput, setNewCatInput] = useState("");
+
+  // Columns state
+  const [columns, setColumns] = useState<ColumnSpec[]>(() =>
+    settings.columns.map((c) => ({ ...c })),
+  );
+  const [colIdx, setColIdx] = useState(0);
+  const [showPromptPreview, setShowPromptPreview] = useState(false);
+  const [addingCol, setAddingCol] = useState(false);
+  const [newColField, setNewColField] = useState<0 | 1 | 2>(0); // 0=name, 1=type, 2=description
+  const [newColName, setNewColName] = useState("");
+  const [newColType, setNewColType] = useState<ColumnType>("string");
+  const [newColDesc, setNewColDesc] = useState("");
+
   const [error, setError] = useState<string | null>(null);
 
-  const cyclePreset = (delta: number) => {
-    const currentIdx = MODEL_PRESETS.findIndex((p) => p.id === model);
+  const cycleModel = (delta: number) => {
+    if (choices.length === 0) return;
+    const currentIdx = choices.findIndex((c) => c.id === model);
     const nextIdx =
       currentIdx === -1
         ? 0
-        : (currentIdx + delta + MODEL_PRESETS.length) % MODEL_PRESETS.length;
-    setModel(MODEL_PRESETS[nextIdx].id);
+        : (currentIdx + delta + choices.length) % choices.length;
+    setModel(choices[nextIdx].id);
+    setModelPickerIdx(nextIdx);
     setError(null);
   };
 
   const trySave = () => {
     const trimmedModel = model.trim();
     if (!trimmedModel) {
+      setTab("general");
       setError("Model cannot be empty.");
       return;
     }
     const parsedPort = Number(port.trim());
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setTab("general");
       setError("Port must be an integer between 1 and 65535.");
       return;
     }
     const trimmedBin = serverBin.trim();
     if (!trimmedBin) {
+      setTab("general");
       setError("llama-server binary path cannot be empty.");
       return;
     }
     const trimmedCsv = outputCsv.trim();
     if (!trimmedCsv) {
+      setTab("general");
       setError("Output CSV path cannot be empty.");
+      return;
+    }
+    if (categories.length === 0) {
+      setTab("categories");
+      setError("At least one category is required.");
+      return;
+    }
+    if (!columns.some((c) => c.enabled)) {
+      setTab("columns");
+      setError("At least one column must be enabled.");
       return;
     }
 
@@ -68,81 +141,386 @@ export function SettingsScreen({
       serverBin: trimmedBin,
       outputCsv: trimmedCsv,
       useCache,
+      categories,
+      columns,
     });
   };
 
   useInput((input, key) => {
-    if (key.escape) {
-      onCancel();
-      return;
-    }
-
-    if (key.tab || key.downArrow) {
-      setActiveIdx((prev) =>
-        key.shift
-          ? (prev - 1 + FIELDS.length) % FIELDS.length
-          : (prev + 1) % FIELDS.length,
-      );
-      setError(null);
-      return;
-    }
-
-    if (key.upArrow) {
-      setActiveIdx((prev) => (prev - 1 + FIELDS.length) % FIELDS.length);
-      setError(null);
-      return;
-    }
-
-    if ((key.ctrl && input === "s") || key.return) {
-      trySave();
-      return;
-    }
-
-    // Field 0: Model (left/right cycles presets, typing edits custom HF repo)
-    if (activeIdx === 0) {
-      if (key.leftArrow) {
-        cyclePreset(-1);
-        return;
+    // Sub-modal: Model Picker
+    if (pickingModel) {
+      if (key.escape) {
+        setPickingModel(false);
+      } else if (key.downArrow || input === "j") {
+        setModelPickerIdx((i) => (choices.length ? (i + 1) % choices.length : 0));
+      } else if (key.upArrow || input === "k") {
+        setModelPickerIdx((i) =>
+          choices.length ? (i - 1 + choices.length) % choices.length : 0,
+        );
+      } else if (key.return) {
+        const chosen = choices[modelPickerIdx];
+        if (chosen) setModel(chosen.id);
+        setPickingModel(false);
       }
-      if (key.rightArrow) {
-        cyclePreset(1);
-        return;
-      }
+      return;
     }
 
-    // Field 4: Cache toggle
-    if (activeIdx === 4) {
-      if (input === " " || key.leftArrow || key.rightArrow) {
-        setUseCache((v) => !v);
+    // Sub-modal: Add Category
+    if (addingCat) {
+      if (key.escape) {
+        setAddingCat(false);
+        setNewCatInput("");
+        setError(null);
+      } else if (key.return) {
+        const cleaned = newCatInput.trim();
+        if (!cleaned) {
+          setError("Category name cannot be empty.");
+          return;
+        }
+        if (categories.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
+          setError(`Category '${cleaned}' already exists.`);
+          return;
+        }
+        setCategories((prev) => [...prev, cleaned]);
+        setCatIdx(categories.length);
+        setAddingCat(false);
+        setNewCatInput("");
+        setError(null);
+      } else if (key.backspace || key.delete) {
+        setNewCatInput((s) => s.slice(0, -1));
+        setError(null);
+      } else if (input && !key.ctrl && !key.meta) {
+        setNewCatInput((s) => s + input);
         setError(null);
       }
       return;
     }
 
-    const setters = [setModel, setPort, setServerBin, setOutputCsv];
-    const setCurrent = setters[activeIdx];
-    if (!setCurrent) return;
-
-    if (key.ctrl && input === "u") {
-      setCurrent("");
-      setError(null);
+    // Sub-modal: Add Custom Column
+    if (addingCol) {
+      if (key.escape) {
+        setAddingCol(false);
+        setNewColName("");
+        setNewColDesc("");
+        setNewColType("string");
+        setNewColField(0);
+        setError(null);
+        return;
+      }
+      if (key.tab || key.downArrow) {
+        setNewColField((f) => ((f + 1) % 3) as 0 | 1 | 2);
+        setError(null);
+        return;
+      }
+      if (key.upArrow) {
+        setNewColField((f) => ((f + 2) % 3) as 0 | 1 | 2);
+        setError(null);
+        return;
+      }
+      if (newColField === 1 && (key.leftArrow || key.rightArrow)) {
+        const idx = COLUMN_TYPES.indexOf(newColType);
+        const next =
+          (idx + (key.rightArrow ? 1 : -1) + COLUMN_TYPES.length) %
+          COLUMN_TYPES.length;
+        setNewColType(COLUMN_TYPES[next]);
+        return;
+      }
+      if (key.return) {
+        if (newColField < 2 && newColDesc.trim() === "" && newColName.trim() !== "") {
+          setNewColField((f) => (f + 1) as 0 | 1 | 2);
+          return;
+        }
+        const label = newColName.trim();
+        const colKey = label
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_|_$/g, "");
+        if (!colKey || colKey === "source_file") {
+          setError("Enter a valid column name (letters/numbers, not 'source_file').");
+          return;
+        }
+        if (columns.some((c) => c.key === colKey)) {
+          setError(`Column '${colKey}' already exists.`);
+          return;
+        }
+        const description =
+          newColDesc.trim() || `Extract ${label} from the receipt or table.`;
+        setColumns((prev) => [
+          ...prev,
+          { key: colKey, label, type: newColType, description, enabled: true },
+        ]);
+        setColIdx(columns.length);
+        setAddingCol(false);
+        setNewColName("");
+        setNewColDesc("");
+        setNewColType("string");
+        setNewColField(0);
+        setError(null);
+        return;
+      }
+      if (key.backspace || key.delete) {
+        if (newColField === 0) setNewColName((s) => s.slice(0, -1));
+        if (newColField === 2) setNewColDesc((s) => s.slice(0, -1));
+        setError(null);
+        return;
+      }
+      if (input && !key.ctrl && !key.meta) {
+        if (newColField === 0) setNewColName((s) => s + input);
+        if (newColField === 2) setNewColDesc((s) => s + input);
+        setError(null);
+      }
       return;
     }
 
-    if (key.backspace || key.delete) {
-      setCurrent((prev) => prev.slice(0, -1));
-      setError(null);
+    // Global Settings controls
+    if (key.escape) {
+      onCancel();
+      return;
+    }
+    if (key.ctrl && input === "s") {
+      trySave();
       return;
     }
 
-    if (input && !key.ctrl && !key.meta) {
-      setCurrent((prev) => prev + input);
+    // Switch tabs with Ctrl+1/2/3 or 1/2/3 (when not typing in General text fields)
+    if (key.ctrl && input === "1") {
+      setTab("general");
       setError(null);
+      return;
+    }
+    if (key.ctrl && input === "2") {
+      setTab("categories");
+      setError(null);
+      return;
+    }
+    if (key.ctrl && input === "3") {
+      setTab("columns");
+      setError(null);
+      return;
+    }
+    if (tab !== "general") {
+      if (input === "1") {
+        setTab("general");
+        setError(null);
+        return;
+      }
+      if (input === "2") {
+        setTab("categories");
+        setError(null);
+        return;
+      }
+      if (input === "3") {
+        setTab("columns");
+        setError(null);
+        return;
+      }
+    }
+
+    // Tab 1: General
+    if (tab === "general") {
+      if (key.tab) {
+        setTab("categories");
+        setError(null);
+        return;
+      }
+      if (key.downArrow) {
+        setGeneralIdx((i) => (i + 1) % GENERAL_FIELDS.length);
+        setError(null);
+        return;
+      }
+      if (key.upArrow) {
+        setGeneralIdx(
+          (i) => (i - 1 + GENERAL_FIELDS.length) % GENERAL_FIELDS.length,
+        );
+        setError(null);
+        return;
+      }
+      if (key.return) {
+        trySave();
+        return;
+      }
+      if (generalIdx === 0) {
+        if (key.leftArrow) {
+          cycleModel(-1);
+          return;
+        }
+        if (key.rightArrow) {
+          cycleModel(1);
+          return;
+        }
+        if (key.ctrl && input === "l") {
+          setPickingModel(true);
+          return;
+        }
+      }
+      if (generalIdx === 4) {
+        if (input === " " || key.leftArrow || key.rightArrow) {
+          setUseCache((v) => !v);
+          setError(null);
+        }
+        return;
+      }
+
+      const setters = [setModel, setPort, setServerBin, setOutputCsv];
+      const setCurrent = setters[generalIdx];
+      if (!setCurrent) return;
+
+      if (key.ctrl && input === "u") {
+        setCurrent("");
+        setError(null);
+      } else if (key.backspace || key.delete) {
+        setCurrent((prev) => prev.slice(0, -1));
+        setError(null);
+      } else if (input && !key.ctrl && !key.meta) {
+        setCurrent((prev) => prev + input);
+        setError(null);
+      }
+      return;
+    }
+
+    // Tab 2: Categories
+    if (tab === "categories") {
+      if (key.tab) {
+        setTab("columns");
+        setError(null);
+      } else if (key.downArrow || input === "j") {
+        setCatIdx((i) => (categories.length ? (i + 1) % categories.length : 0));
+      } else if (key.upArrow || input === "k") {
+        setCatIdx((i) =>
+          categories.length ? (i - 1 + categories.length) % categories.length : 0,
+        );
+      } else if (input === "a") {
+        setAddingCat(true);
+        setNewCatInput("");
+        setError(null);
+      } else if (input === "d" || key.delete || key.backspace) {
+        if (categories.length <= 1) {
+          setError("Must keep at least 1 category.");
+          return;
+        }
+        setCategories((prev) => {
+          const next = prev.filter((_, idx) => idx !== catIdx);
+          setCatIdx((i) => Math.min(i, Math.max(0, next.length - 1)));
+          return next;
+        });
+        setError(null);
+      } else if (input === "r") {
+        setCategories([...DEFAULT_CATEGORIES]);
+        setCatIdx(0);
+        setError(null);
+      } else if (key.return) {
+        trySave();
+      }
+      return;
+    }
+
+    // Tab 3: Columns & Prompt
+    if (tab === "columns") {
+      if (key.tab) {
+        setTab("general");
+        setError(null);
+      } else if (key.downArrow || input === "j") {
+        setColIdx((i) => (columns.length ? (i + 1) % columns.length : 0));
+      } else if (key.upArrow || input === "k") {
+        setColIdx((i) =>
+          columns.length ? (i - 1 + columns.length) % columns.length : 0,
+        );
+      } else if (input === " ") {
+        setColumns((prev) =>
+          prev.map((c, idx) =>
+            idx === colIdx ? { ...c, enabled: !c.enabled } : c,
+          ),
+        );
+        setError(null);
+      } else if (input === "[" && colIdx > 0) {
+        setColumns((prev) => {
+          const next = [...prev];
+          [next[colIdx - 1], next[colIdx]] = [next[colIdx], next[colIdx - 1]];
+          return next;
+        });
+        setColIdx((i) => i - 1);
+      } else if (input === "]" && colIdx < columns.length - 1) {
+        setColumns((prev) => {
+          const next = [...prev];
+          [next[colIdx + 1], next[colIdx]] = [next[colIdx], next[colIdx + 1]];
+          return next;
+        });
+        setColIdx((i) => i + 1);
+      } else if (input === "a") {
+        setAddingCol(true);
+        setNewColField(0);
+        setNewColName("");
+        setNewColDesc("");
+        setNewColType("string");
+        setError(null);
+      } else if (input === "d" || key.delete) {
+        if (columns.length <= 1) {
+          setError("Must keep at least 1 column.");
+          return;
+        }
+        setColumns((prev) => {
+          const next = prev.filter((_, idx) => idx !== colIdx);
+          setColIdx((i) => Math.min(i, Math.max(0, next.length - 1)));
+          return next;
+        });
+        setError(null);
+      } else if (input === "p") {
+        setShowPromptPreview((v) => !v);
+      } else if (input === "r") {
+        setColumns(DEFAULT_COLUMNS.map((c) => ({ ...c })));
+        setColIdx(0);
+        setError(null);
+      } else if (key.return) {
+        trySave();
+      }
     }
   });
 
-  const matchedPreset = MODEL_PRESETS.find((p) => p.id === model);
-  const values = [
+  if (pickingModel) {
+    const localCount = choices.filter((c) => c.source === "local").length;
+    return (
+      <Box
+        flexDirection="column"
+        borderStyle="round"
+        borderColor={THEME.cyan}
+        paddingX={2}
+        paddingY={1}
+      >
+        <Text bold color={THEME.cyan}>
+          ◈ Select Model ({choices.length} available — {localCount} local GGUF)
+        </Text>
+        <Text color={THEME.muted}>
+          Auto-discovered from Hugging Face presets & E:\003Resources\003Model
+        </Text>
+        <Box height={1} />
+        {choices.slice(0, 14).map((choice, idx) => {
+          const active = idx === modelPickerIdx;
+          return (
+            <Box key={choice.id} justifyContent="space-between">
+              <Text color={active ? THEME.cyan : THEME.text} bold={active}>
+                {active ? "▸ " : "  "}
+                <Text
+                  color={choice.source === "local" ? THEME.emerald : THEME.amber}
+                >
+                  [{choice.source === "local" ? "LOCAL" : "HF"}]
+                </Text>{" "}
+                {choice.label}
+              </Text>
+              <Text color={THEME.muted}>
+                {"  "}
+                {choice.sizeLabel ?? choice.id}
+              </Text>
+            </Box>
+          );
+        })}
+        <Box height={1} />
+        <Text color={THEME.muted}>↑/↓ Select • Enter Confirm • Esc Back</Text>
+      </Box>
+    );
+  }
+
+  const matched = choices.find((c) => c.id === model);
+  const generalValues = [
     model,
     port,
     serverBin,
@@ -150,58 +528,232 @@ export function SettingsScreen({
     useCache ? "ON (skip already-processed images)" : "OFF (always re-run OCR)",
   ];
 
+  const livePrompt = showPromptPreview
+    ? buildExtractionPrompt(columns, categories, {
+        paddlePrefix: model.toLowerCase().includes("paddleocr"),
+      })
+    : "";
+
   return (
     <Box
       flexDirection="column"
       borderStyle="round"
-      borderColor="blue"
+      borderColor={THEME.cyan}
       paddingX={2}
       paddingY={1}
     >
-      <Text bold color="blue">
-        Settings
-      </Text>
-      <Text color="gray">
-        Saved to .photo2xl_settings.json (restarts llama-server if model/port changes)
-      </Text>
-      <Box height={1} />
-
-      {FIELDS.map((field, idx) => {
-        const active = idx === activeIdx;
-        return (
-          <Box key={field.key} flexDirection="row">
-            <Box width={23}>
-              <Text color={active ? "blue" : "gray"} bold={active}>
-                {active ? "▸ " : "  "}
-                {field.label}:
+      {/* Tab Header */}
+      <Box justifyContent="space-between">
+        <Box gap={2}>
+          {TABS.map((t) => {
+            const active = t.id === tab;
+            return (
+              <Text
+                key={t.id}
+                bold={active}
+                color={active ? THEME.cyan : THEME.muted}
+              >
+                {active ? `◈ [${t.num}] ${t.label}` : `  [${t.num}] ${t.label}`}
               </Text>
-            </Box>
-            <Box>
-              <Text color={idx === 4 ? (useCache ? "green" : "yellow") : "white"}>
-                {values[idx]}
-              </Text>
-              {active && idx < 4 && <Text color="blue">█</Text>}
-              {idx === 0 && matchedPreset && (
-                <Text color="gray">  ({matchedPreset.label})</Text>
-              )}
-            </Box>
-          </Box>
-        );
-      })}
-
-      <Box marginTop={1} flexDirection="column">
-        <Text color="gray">
-          Model presets (←/→ on Model field):{" "}
-          {MODEL_PRESETS.map((p) => p.label).join("  •  ")}
-        </Text>
-        {error ? (
-          <Text color="red">{error}</Text>
-        ) : (
-          <Text color="gray">
-            ↑/↓/Tab Move • ←/→ Cycle Model/Cache • Ctrl+U Clear • Enter Save • Esc Back
-          </Text>
-        )}
+            );
+          })}
+        </Box>
+        <Text color={THEME.muted}>Tab: Next Tab • Ctrl+S: Save</Text>
       </Box>
+      <Text color={THEME.border}>
+        ──────────────────────────────────────────────────────────────────────────
+      </Text>
+
+      {/* Tab 1: General */}
+      {tab === "general" && (
+        <Box flexDirection="column" marginTop={1}>
+          {GENERAL_FIELDS.map((field, idx) => {
+            const active = idx === generalIdx;
+            return (
+              <Box key={field.key} flexDirection="row">
+                <Box width={25}>
+                  <Text color={active ? THEME.cyan : THEME.muted} bold={active}>
+                    {active ? "▸ " : "  "}
+                    {field.label}:
+                  </Text>
+                </Box>
+                <Box>
+                  <Text
+                    color={
+                      idx === 4
+                        ? useCache
+                          ? THEME.emerald
+                          : THEME.amber
+                        : idx === 0
+                          ? THEME.amber
+                          : THEME.text
+                    }
+                  >
+                    {generalValues[idx]}
+                  </Text>
+                  {active && idx < 4 && <Text color={THEME.cyan}>█</Text>}
+                  {idx === 0 && matched && (
+                    <Text color={THEME.muted}>
+                      {"  "}[{matched.source === "local" ? "LOCAL" : "HF"}]{" "}
+                      {matched.label}
+                    </Text>
+                  )}
+                </Box>
+              </Box>
+            );
+          })}
+          <Box marginTop={1}>
+            <Text color={THEME.muted}>
+              ↑/↓ Field • ←/→ Cycle Model/Cache • Ctrl+L Model List ({choices.length}) • Tab Next Tab • Enter/Ctrl+S Save • Esc Back
+            </Text>
+          </Box>
+        </Box>
+      )}
+
+      {/* Tab 2: Categories */}
+      {tab === "categories" && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text color={THEME.muted}>
+            Allowed categories injected into the LLM prompt & JSON schema ({categories.length}):
+          </Text>
+          <Box flexDirection="column" marginTop={1}>
+            {categories.map((cat, idx) => {
+              const active = idx === catIdx && !addingCat;
+              return (
+                <Text
+                  key={cat}
+                  color={active ? THEME.cyan : THEME.text}
+                  bold={active}
+                >
+                  {active ? "▸ " : "  "}
+                  {cat}
+                </Text>
+              );
+            })}
+          </Box>
+
+          {addingCat && (
+            <Box marginTop={1}>
+              <Text color={THEME.amber} bold>
+                New Category:{" "}
+              </Text>
+              <Text color={THEME.text}>{newCatInput}</Text>
+              <Text color={THEME.cyan}>█</Text>
+            </Box>
+          )}
+
+          <Box marginTop={1}>
+            <Text color={THEME.muted}>
+              {addingCat
+                ? "Enter Add • Esc Cancel"
+                : "↑/↓ Move • a Add Category • d Delete • r Reset Defaults • Tab Next Tab • Enter/Ctrl+S Save • Esc Back"}
+            </Text>
+          </Box>
+        </Box>
+      )}
+
+      {/* Tab 3: Columns & Prompt */}
+      {tab === "columns" && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text color={THEME.muted}>
+            Active CSV & OCR columns (source_file is always appended last):
+          </Text>
+          <Box flexDirection="column" marginTop={1}>
+            {columns.map((col, idx) => {
+              const active = idx === colIdx && !addingCol;
+              return (
+                <Box key={col.key} justifyContent="space-between">
+                  <Text
+                    color={
+                      active
+                        ? THEME.cyan
+                        : col.enabled
+                          ? THEME.text
+                          : THEME.muted
+                    }
+                    bold={active}
+                  >
+                    {active ? "▸ " : "  "}
+                    <Text color={col.enabled ? THEME.emerald : THEME.muted}>
+                      {col.enabled ? "[x]" : "[ ]"}
+                    </Text>{" "}
+                    {col.key.padEnd(12)}{" "}
+                    <Text color={THEME.amber}>[{col.type.padEnd(8)}]</Text>{" "}
+                    {col.description.slice(0, 44)}
+                    {col.description.length > 44 ? "…" : ""}
+                  </Text>
+                </Box>
+              );
+            })}
+          </Box>
+
+          {addingCol && (
+            <Box
+              flexDirection="column"
+              marginTop={1}
+              borderStyle="single"
+              borderColor={THEME.amber}
+              paddingX={1}
+            >
+              <Text bold color={THEME.amber}>
+                Add Custom Column
+              </Text>
+              <Text>
+                <Text color={newColField === 0 ? THEME.cyan : THEME.muted}>
+                  {newColField === 0 ? "▸ " : "  "}Name:{" "}
+                </Text>
+                <Text color={THEME.text}>{newColName}</Text>
+                {newColField === 0 && <Text color={THEME.cyan}>█</Text>}
+              </Text>
+              <Text>
+                <Text color={newColField === 1 ? THEME.cyan : THEME.muted}>
+                  {newColField === 1 ? "▸ " : "  "}Type (←/→):{" "}
+                </Text>
+                <Text color={THEME.amber}>{newColType}</Text>
+              </Text>
+              <Text>
+                <Text color={newColField === 2 ? THEME.cyan : THEME.muted}>
+                  {newColField === 2 ? "▸ " : "  "}Prompt Hint:{" "}
+                </Text>
+                <Text color={THEME.text}>{newColDesc}</Text>
+                {newColField === 2 && <Text color={THEME.cyan}>█</Text>}
+              </Text>
+              <Text color={THEME.muted}>
+                Tab/↑↓ Field • ←/→ Type • Enter Add • Esc Cancel
+              </Text>
+            </Box>
+          )}
+
+          {showPromptPreview && (
+            <Box
+              flexDirection="column"
+              marginTop={1}
+              borderStyle="single"
+              borderColor={THEME.border}
+              paddingX={1}
+            >
+              <Text bold color={THEME.cyan}>
+                ◈ Live Generated LLM Prompt
+              </Text>
+              <Text color={THEME.text}>{livePrompt}</Text>
+            </Box>
+          )}
+
+          {!addingCol && (
+            <Box marginTop={1}>
+              <Text color={THEME.muted}>
+                ↑/↓ Move • Space Toggle • [/] Reorder • a Add Column • d Delete • p {showPromptPreview ? "Hide" : "Preview"} Prompt • r Reset • Enter/Ctrl+S Save
+              </Text>
+            </Box>
+          )}
+        </Box>
+      )}
+
+      {error && (
+        <Box marginTop={1}>
+          <Text color={THEME.coral}>{error}</Text>
+        </Box>
+      )}
     </Box>
   );
 }

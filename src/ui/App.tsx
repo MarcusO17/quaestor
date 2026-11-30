@@ -3,14 +3,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
 import { openImageViewer, pickFolderDialog, pickImagesDialog } from "../dialog.js";
 import * as exporter from "../exporter.js";
-import type { BudgetRow } from "../schema.js";
+import { isPdfFile } from "../pdf.js";
+import { activeColumns, type BudgetRow } from "../schema.js";
 import { LlamaServer, type ServerConfig } from "../server.js";
 import { saveSettings, type UserSettings } from "../settings.js";
 import { runBatch, scanImages, type WorkerEvent } from "../worker.js";
 import { type HomeAction, HomeScreen } from "./HomeScreen.js";
 import { InsertModal, type InsertPrefill } from "./InsertModal.js";
 import { PathModal } from "./PathModal.js";
+import { PdfPagesModal } from "./PdfPagesModal.js";
 import { SettingsScreen } from "./SettingsScreen.js";
+import { THEME } from "./theme.js";
 
 export interface AppConfig {
   dir: string;
@@ -24,6 +27,7 @@ type Screen =
   | { name: "home" }
   | { name: "settings" }
   | { name: "picker" }
+  | { name: "pdf_pages"; filePath: string }
   | { name: "running" }
   | { name: "review" }
   | { name: "edit_row"; rowIndex: number }
@@ -118,6 +122,7 @@ export function App({ config }: { config: AppConfig }) {
 
   const [images, setImages] = useState<SelectableImage[]>([]);
   const [sourcePaths, setSourcePaths] = useState<Record<string, string>>({});
+  const [pdfPagesMap, setPdfPagesMap] = useState<Record<string, number[]>>({});
   const [pickerIdx, setPickerIdx] = useState(0);
   const [rows, setRows] = useState<BudgetRow[]>([]);
   const [reviewIdx, setReviewIdx] = useState(0);
@@ -135,6 +140,8 @@ export function App({ config }: { config: AppConfig }) {
   const [runDone, setRunDone] = useState(0);
   const [runFailed, setRunFailed] = useState(0);
   const [runStatus, setRunStatus] = useState("");
+  const [streamMeta, setStreamMeta] = useState<string>("");
+  const [streamTail, setStreamTail] = useState<string>("");
   const [cancelling, setCancelling] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -280,6 +287,8 @@ export function App({ config }: { config: AppConfig }) {
     setRunDone(0);
     setRunFailed(0);
     setRunStatus("Preparing batch...");
+    setStreamMeta("");
+    setStreamTail("");
     setCancelling(false);
     setNotice(null);
     setScreen({ name: "running" });
@@ -298,6 +307,9 @@ export function App({ config }: { config: AppConfig }) {
         cachePath: settings.cachePath,
         useCache: settings.useCache,
         serverConfig: toServerConfig(settings),
+        columns: settings.columns,
+        categories: settings.categories,
+        pdfPages: pdfPagesMap,
         sharedServer,
       },
       (ev: WorkerEvent) => {
@@ -321,10 +333,21 @@ export function App({ config }: { config: AppConfig }) {
             setRunStatus(
               `Extracting [${ev.index + 1}/${ev.total}] ${ev.filename}...`,
             );
+            setStreamMeta("");
+            setStreamTail("");
             pushLog(
               "info",
               `[${ev.index + 1}/${ev.total}] Processing ${ev.filename}...`,
             );
+            break;
+          case "file_log":
+            pushLog("info", ev.text);
+            break;
+          case "stream_update":
+            setStreamMeta(
+              `Page ${ev.page}/${ev.totalPages} • ${ev.tokens} tok • ${ev.tokPerSec.toFixed(1)} tok/s`,
+            );
+            setStreamTail(ev.preview);
             break;
           case "file_succeeded":
             setRunDone((d) => d + 1);
@@ -382,7 +405,7 @@ export function App({ config }: { config: AppConfig }) {
       },
       controller.signal,
     );
-  }, [images, settings, ensureBackgroundServer, refreshImages, pushLog]);
+  }, [images, settings, pdfPagesMap, ensureBackgroundServer, refreshImages, pushLog]);
 
   const viewPhotoByFilename = useCallback(
     (filename: string, explicitPath?: string) => {
@@ -579,6 +602,16 @@ export function App({ config }: { config: AppConfig }) {
           if (img) {
             viewPhotoByFilename(img.filename, img.path);
           }
+        } else if (input === "g") {
+          const img = images[pickerIdx];
+          if (img && isPdfFile(img.path)) {
+            setScreen({ name: "pdf_pages", filePath: img.path });
+          } else {
+            setNotice({
+              kind: "info",
+              text: "Page selection is only available for .pdf files.",
+            });
+          }
         } else if (input === "s") {
           setScreen({ name: "settings" });
         } else if (input === "l") {
@@ -630,7 +663,11 @@ export function App({ config }: { config: AppConfig }) {
             return;
           }
           try {
-            const count = exporter.appendRows(settings.outputCsv, rows);
+            const count = exporter.appendRows(
+              settings.outputCsv,
+              rows,
+              settings.columns,
+            );
             setRows([]);
             setReviewIdx(0);
             pushLog("success", `Appended ${count} row(s) to ${settings.outputCsv}.`);
@@ -653,6 +690,7 @@ export function App({ config }: { config: AppConfig }) {
         !dialogOpen &&
         screen.name !== "home" &&
         screen.name !== "settings" &&
+        screen.name !== "pdf_pages" &&
         screen.name !== "edit_row" &&
         screen.name !== "insert" &&
         screen.name !== "path",
@@ -663,19 +701,27 @@ export function App({ config }: { config: AppConfig }) {
     () => images.filter((i) => i.selected).length,
     [images],
   );
+  const enabledCols = useMemo(
+    () => activeColumns(settings.columns),
+    [settings.columns],
+  );
   const totalAmount = useMemo(
-    () => rows.reduce((sum, r) => sum + r.amount, 0),
+    () =>
+      rows.reduce((sum, r) => {
+        const val = Number(r.amount ?? 0);
+        return sum + (Number.isFinite(val) ? val : 0);
+      }, 0),
     [rows],
   );
 
   const noticeColor =
     notice?.kind === "success"
-      ? "green"
+      ? THEME.emerald
       : notice?.kind === "warning"
-        ? "yellow"
+        ? THEME.amber
         : notice?.kind === "error"
-          ? "red"
-          : "gray";
+          ? THEME.coral
+          : THEME.muted;
 
   const returnScreen = (
     target: "home" | "picker" | "review",
@@ -690,27 +736,29 @@ export function App({ config }: { config: AppConfig }) {
       {/* Header */}
       <Box
         borderStyle="round"
-        borderColor="gray"
+        borderColor={THEME.border}
         paddingX={1}
         justifyContent="space-between"
       >
         <Box>
-          <Text bold color="blue">
-            photo2xl
+          <Text bold color={THEME.cyan}>
+            ◈ Quaestor
           </Text>
-          <Text color="gray"> │ </Text>
-          <Text bold>{screen.name.toUpperCase()}</Text>
-          <Text color="gray"> → {settings.outputCsv}</Text>
+          <Text color={THEME.muted}> │ </Text>
+          <Text bold color={THEME.text}>
+            {screen.name.toUpperCase()}
+          </Text>
+          <Text color={THEME.muted}> → {settings.outputCsv}</Text>
           {llmStatus !== "idle" && (
             <>
-              <Text color="gray"> │ </Text>
+              <Text color={THEME.muted}> │ </Text>
               <Text
                 color={
                   llmStatus === "ready"
-                    ? "green"
+                    ? THEME.emerald
                     : llmStatus === "error"
-                      ? "red"
-                      : "yellow"
+                      ? THEME.coral
+                      : THEME.amber
                 }
               >
                 {llmStatus === "ready"
@@ -731,6 +779,7 @@ export function App({ config }: { config: AppConfig }) {
           <HomeScreen
             dir={dir}
             settings={settings}
+            llmStatus={llmStatus}
             disabled={dialogOpen}
             onAction={handleHomeAction}
           />
@@ -778,7 +827,7 @@ export function App({ config }: { config: AppConfig }) {
             {images.length === 0 ? (
               <Box flexDirection="column" marginY={1}>
                 <Text color="gray">
-                  No supported images found (.jpg, .jpeg, .png, .webp, .gif, .bmp).
+                  No supported files found (.jpg, .jpeg, .png, .webp, .gif, .bmp, .pdf).
                 </Text>
                 <Text color="blue">
                   Press [o] to pick images, [f] to pick a folder, [p] to paste a path, or [i] for manual entry.
@@ -787,17 +836,24 @@ export function App({ config }: { config: AppConfig }) {
             ) : (
               images.map((img, idx) => {
                 const active = idx === pickerIdx;
+                const pdfPages = pdfPagesMap[img.path];
+                const pageBadge = isPdfFile(img.path)
+                  ? pdfPages && pdfPages.length > 0
+                    ? ` [p:${pdfPages.join(",")}]`
+                    : " [all pages]"
+                  : "";
                 return (
                   <Box key={img.path} justifyContent="space-between">
                     <Text
-                      color={active ? "blue" : img.selected ? "white" : "gray"}
+                      color={active ? THEME.cyan : img.selected ? THEME.text : THEME.muted}
                       bold={active}
                     >
                       {active ? "▸ " : "  "}
                       {img.selected ? "[x] " : "[ ] "}
                       {img.filename}
+                      {pageBadge && <Text color={THEME.amber}>{pageBadge}</Text>}
                     </Text>
-                    <Text color={img.cached ? "blue" : "gray"}>
+                    <Text color={img.cached ? THEME.cyan : THEME.muted}>
                       {img.cached ? "cached" : "pending"}
                     </Text>
                   </Box>
@@ -807,23 +863,54 @@ export function App({ config }: { config: AppConfig }) {
           </Box>
         )}
 
+        {screen.name === "pdf_pages" && (
+          <PdfPagesModal
+            filePath={screen.filePath}
+            initialPages={pdfPagesMap[screen.filePath]}
+            onViewPdf={() =>
+              viewPhotoByFilename(path.basename(screen.filePath), screen.filePath)
+            }
+            onCancel={() => setScreen({ name: "picker" })}
+            onConfirm={(pages) => {
+              setPdfPagesMap((prev) => ({ ...prev, [screen.filePath]: pages }));
+              pushLog(
+                "info",
+                `Selected PDF pages for ${path.basename(screen.filePath)}: ${pages.join(", ")}`,
+              );
+              setNotice({
+                kind: "success",
+                text: `Selected ${pages.length} page(s) (${pages.join(",")}) for ${path.basename(screen.filePath)}.`,
+              });
+              setScreen({ name: "picker" });
+            }}
+          />
+        )}
+
         {screen.name === "running" && (
           <Box
             flexDirection="column"
             borderStyle="round"
-            borderColor="blue"
+            borderColor={THEME.cyan}
             paddingX={1}
           >
-            <Text color={cancelling ? "yellow" : "blue"} bold>
+            <Text color={cancelling ? THEME.amber : THEME.cyan} bold>
               {cancelling ? "Cancelling batch..." : runStatus}
             </Text>
             <Box marginTop={1}>
               <ProgressBar done={runDone} total={runTotal} />
-              <Text>
+              <Text color={THEME.text}>
                 {" "}
                 {runDone}/{runTotal} files • {rows.length} rows
               </Text>
             </Box>
+            {streamMeta && (
+              <Box flexDirection="column" marginTop={1}>
+                <Text color={THEME.emerald} bold>
+                  ◈ Streaming LLM Output ({streamMeta})
+                </Text>
+                <Text color={THEME.muted}>{streamTail || "..."}</Text>
+              </Box>
+            )}
           </Box>
         )}
 
@@ -831,35 +918,81 @@ export function App({ config }: { config: AppConfig }) {
           <Box
             flexDirection="column"
             borderStyle="round"
-            borderColor="gray"
+            borderColor={THEME.border}
             paddingX={1}
           >
-            <Text bold>
-              Review Extracted Rows ({rows.length} rows • Total:{" "}
-              <Text color="green">{totalAmount.toFixed(2)}</Text> • Failed:{" "}
-              <Text color={runFailed > 0 ? "red" : "gray"}>{runFailed}</Text>)
+            <Text bold color={THEME.text}>
+              ◈ Review Extracted Rows ({rows.length} rows • Total:{" "}
+              <Text color={THEME.emerald}>{totalAmount.toFixed(2)}</Text> • Failed:{" "}
+              <Text color={runFailed > 0 ? THEME.coral : THEME.muted}>
+                {runFailed}
+              </Text>
+              )
             </Text>
             {rows.length === 0 ? (
-              <Text color="gray">
+              <Text color={THEME.muted}>
                 No rows queued. Press [i] for manual entry or [Esc] to go back.
               </Text>
             ) : (
-              rows.map((r, idx) => {
-                const active = idx === reviewIdx;
-                return (
-                  <Text
-                    key={`${r.source_file}-${idx}`}
-                    color={active ? "blue" : "white"}
-                    bold={active}
-                  >
-                    {active ? "▸ " : "  "}
-                    {(r.date || "----").padEnd(10)} │{" "}
-                    {r.merchant.slice(0, 24).padEnd(24)} │{" "}
-                    {r.category.slice(0, 14).padEnd(14)} │{" "}
-                    {r.amount.toFixed(2).padStart(8)} │ {r.source_file}
-                  </Text>
-                );
-              })
+              <>
+                <Text bold color={THEME.cyan}>
+                  {"  "}
+                  {enabledCols
+                    .map((col) => {
+                      if (col.type === "number") return col.label.padStart(8);
+                      if (col.type === "date") return col.label.padEnd(10);
+                      const width = col.key === "merchant" ? 22 : 14;
+                      return col.label.slice(0, width).padEnd(width);
+                    })
+                    .join(" │ ")}{" "}
+                  │ Source
+                </Text>
+                <Text color={THEME.border}>
+                  {"  "}
+                  {enabledCols
+                    .map((col) => {
+                      if (col.type === "number") return "────────";
+                      if (col.type === "date") return "──────────";
+                      const width = col.key === "merchant" ? 22 : 14;
+                      return "─".repeat(width);
+                    })
+                    .join("─┼─")}
+                  ─┼─{"─".repeat(18)}
+                </Text>
+                {rows.map((r, idx) => {
+                  const active = idx === reviewIdx;
+                  const cells = enabledCols.map((col) => {
+                    const val = r[col.key];
+                    if (col.type === "number") {
+                      const num = Number(val ?? 0);
+                      return (Number.isFinite(num) ? num.toFixed(2) : "0.00").padStart(8);
+                    }
+                    if (col.type === "date") {
+                      return String(val || "----").padEnd(10);
+                    }
+                    const width = col.key === "merchant" ? 22 : 14;
+                    return String(val ?? "").slice(0, width).padEnd(width);
+                  });
+                  return (
+                    <Text
+                      key={`${r.source_file}-${idx}`}
+                      color={active ? THEME.cyan : THEME.text}
+                      bold={active}
+                    >
+                      {active ? "▸ " : "  "}
+                      {cells.join(" │ ")} │ {r.source_file}
+                    </Text>
+                  );
+                })}
+                {rows[reviewIdx]?._raw_ocr && (
+                  <Box marginTop={1}>
+                    <Text color={THEME.muted}>
+                      ◈ Raw OCR (reference only, not exported):{" "}
+                      <Text color={THEME.amber}>{rows[reviewIdx]._raw_ocr}</Text>
+                    </Text>
+                  </Box>
+                )}
+              </>
             )}
           </Box>
         )}
@@ -868,7 +1001,10 @@ export function App({ config }: { config: AppConfig }) {
           <InsertModal
             mode="edit"
             outputCsv={settings.outputCsv}
+            columns={settings.columns}
+            categories={settings.categories}
             sourceFile={rows[screen.rowIndex].source_file}
+            rawOcr={rows[screen.rowIndex]._raw_ocr}
             photoPath={
               rows[screen.rowIndex].source_file !== "manual"
                 ? (sourcePaths[rows[screen.rowIndex].source_file] ??
@@ -880,12 +1016,16 @@ export function App({ config }: { config: AppConfig }) {
                 ? () => viewPhotoByFilename(rows[screen.rowIndex].source_file)
                 : undefined
             }
-            prefill={{
-              date: rows[screen.rowIndex].date,
-              merchant: rows[screen.rowIndex].merchant,
-              category: rows[screen.rowIndex].category,
-              amount: rows[screen.rowIndex].amount.toFixed(2),
-            }}
+            prefill={Object.fromEntries(
+              enabledCols.map((col) => {
+                const raw = rows[screen.rowIndex][col.key];
+                const str =
+                  col.type === "number" && typeof raw === "number"
+                    ? raw.toFixed(2)
+                    : String(raw ?? "");
+                return [col.key, str];
+              }),
+            )}
             onCancel={() => setScreen({ name: "review" })}
             onSubmit={(updated) => {
               const targetIdx = screen.rowIndex;
@@ -894,7 +1034,7 @@ export function App({ config }: { config: AppConfig }) {
               );
               pushLog(
                 "info",
-                `Edited row #${targetIdx + 1}: ${updated.date || "(no date)"} | ${updated.merchant} | ${updated.category} | ${updated.amount.toFixed(2)}`,
+                `Edited row #${targetIdx + 1}: ${enabledCols.map((c) => updated[c.key]).join(" | ")}`,
               );
               setNotice({
                 kind: "success",
@@ -908,18 +1048,20 @@ export function App({ config }: { config: AppConfig }) {
         {screen.name === "insert" && (
           <InsertModal
             outputCsv={settings.outputCsv}
+            columns={settings.columns}
+            categories={settings.categories}
             prefill={config.prefillInsert}
             onCancel={() => setScreen(returnScreen(screen.returnTo))}
             onSubmit={(row) => {
               try {
-                exporter.appendRows(settings.outputCsv, [row]);
+                exporter.appendRows(settings.outputCsv, [row], settings.columns);
                 pushLog(
                   "success",
-                  `Manual entry saved: ${row.merchant} (${row.amount.toFixed(2)}) → ${settings.outputCsv}`,
+                  `Manual entry saved: ${enabledCols.map((c) => row[c.key]).join(" | ")} → ${settings.outputCsv}`,
                 );
                 setNotice({
                   kind: "success",
-                  text: `Saved manual entry (${row.merchant} ${row.amount.toFixed(2)}) to ${settings.outputCsv}.`,
+                  text: `Saved manual entry to ${settings.outputCsv}.`,
                 });
                 setScreen(returnScreen(screen.returnTo));
               } catch (err) {
@@ -960,27 +1102,27 @@ export function App({ config }: { config: AppConfig }) {
       <Box
         flexDirection="column"
         borderStyle="round"
-        borderColor="gray"
+        borderColor={THEME.border}
         paddingX={1}
         marginBottom={1}
       >
-        <Text bold color="gray">
-          Activity Log ({activityLog.length}){logExpanded ? " [expanded]" : ""} — press [l] to {logExpanded ? "collapse" : "expand"}
+        <Text bold color={THEME.muted}>
+          ◈ Activity Log ({activityLog.length}){logExpanded ? " [expanded]" : ""} — press [l] to {logExpanded ? "collapse" : "expand"}
         </Text>
         {activityLog.length === 0 ? (
-          <Text color="gray">No activity yet.</Text>
+          <Text color={THEME.muted}>No activity yet.</Text>
         ) : (
           activityLog.slice(-(logExpanded ? 14 : 5)).map((entry, idx) => (
             <Text
               key={`${entry.time}-${idx}`}
               color={
                 entry.kind === "success"
-                  ? "green"
+                  ? THEME.emerald
                   : entry.kind === "error"
-                    ? "red"
+                    ? THEME.coral
                     : entry.kind === "warning"
-                      ? "yellow"
-                      : "gray"
+                      ? THEME.amber
+                      : THEME.muted
               }
             >
               [{entry.time}] {entry.text}
@@ -997,8 +1139,8 @@ export function App({ config }: { config: AppConfig }) {
           </Text>
         )}
         {screen.name === "picker" && (
-          <Text color="gray">
-            ↑/↓ Move • Space Toggle • v View Photo • o Images • f Folder • p Path • Enter Run OCR • l Log • i Manual • s Settings • Esc Home • q Quit
+          <Text color={THEME.muted}>
+            ↑/↓ Move • Space Toggle • g PDF Pages • v View • o Files • f Folder • Enter Run OCR • l Log • s Settings • Esc Home • q Quit
           </Text>
         )}
         {screen.name === "running" && (
@@ -1019,5 +1161,5 @@ function ProgressBar({ done, total }: { done: number; total: number }) {
   const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
   const filled = Math.round(ratio * width);
   const bar = "█".repeat(filled) + "░".repeat(width - filled);
-  return <Text color="blue">[{bar}]</Text>;
+  return <Text color={THEME.cyan}>[{bar}]</Text>;
 }

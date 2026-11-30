@@ -63,6 +63,38 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function findSiblingMmproj(modelPath: string): string | null {
+  try {
+    const dir = path.dirname(modelPath);
+    const entries = fs.readdirSync(dir);
+    const mmproj = entries.find(
+      (f) => f.toLowerCase().includes("mmproj") && f.toLowerCase().endsWith(".gguf"),
+    );
+    return mmproj ? path.join(dir, mmproj) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildServerArgs(config: ServerConfig): string[] {
+  const isLocalFile =
+    config.model.toLowerCase().endsWith(".gguf") &&
+    fs.existsSync(config.model) &&
+    fs.statSync(config.model).isFile();
+
+  if (isLocalFile) {
+    const args = ["-m", config.model];
+    const mmproj = findSiblingMmproj(config.model);
+    if (mmproj) {
+      args.push("--mmproj", mmproj);
+    }
+    args.push("--port", String(config.port), "--temp", "0");
+    return args;
+  }
+
+  return ["-hf", config.model, "--port", String(config.port), "--temp", "0"];
+}
+
 /**
  * On-demand `llama-server` child process manager.
  * Always call `stop()` in a `finally` block so no background daemon remains.
@@ -104,14 +136,10 @@ export class LlamaServer {
     signal?: AbortSignal,
     onLog?: (line: string) => void,
   ): Promise<LlamaServer> {
-    const child = spawn(
-      config.binary,
-      ["-hf", config.model, "--port", String(config.port), "--temp", "0"],
-      {
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const child = spawn(config.binary, buildServerArgs(config), {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
 
     const attachStream = (stream: NodeJS.ReadableStream | null) => {
       if (!stream || !onLog) return;

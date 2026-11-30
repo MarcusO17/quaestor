@@ -1,56 +1,82 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { renderTerminalPreview } from "../preview.js";
 import {
+  activeColumns,
   type BudgetRow,
-  CATEGORIES,
-  cleanText,
-  isValidIsoDate,
-  normalizeAmount,
+  type ColumnSpec,
+  DEFAULT_CATEGORIES,
+  DEFAULT_COLUMNS,
   todayIso,
+  validateRowInputs,
 } from "../schema.js";
+import { THEME } from "./theme.js";
 
-export interface InsertPrefill {
-  date?: string;
-  merchant?: string;
-  category?: string;
-  amount?: string;
-}
+export type InsertPrefill = Record<string, string | undefined>;
 
 interface InsertModalProps {
   outputCsv: string;
+  columns?: ColumnSpec[];
+  categories?: string[];
   prefill?: InsertPrefill;
   mode?: "manual" | "edit";
   sourceFile?: string;
+  rawOcr?: string;
   photoPath?: string;
   onViewPhoto?: () => void;
   onCancel: () => void;
   onSubmit: (row: BudgetRow) => void;
 }
 
-const FIELDS = [
-  { key: "date", label: "Date (YYYY-MM-DD)", placeholder: "YYYY-MM-DD" },
-  { key: "merchant", label: "Merchant", placeholder: "e.g. Trader Joe's" },
-  { key: "category", label: "Category (←/→)", placeholder: "e.g. Food" },
-  { key: "amount", label: "Amount", placeholder: "e.g. 24.50" },
-] as const;
+function placeholderFor(col: ColumnSpec): string {
+  switch (col.type) {
+    case "date":
+      return "YYYY-MM-DD";
+    case "number":
+      return "e.g. 24.50";
+    case "category":
+      return "←/→ to cycle";
+    default:
+      return `enter ${col.label.toLowerCase()}`;
+  }
+}
 
 export function InsertModal({
   outputCsv,
+  columns = DEFAULT_COLUMNS,
+  categories = DEFAULT_CATEGORIES,
   prefill,
   mode = "manual",
   sourceFile = "manual",
+  rawOcr,
   photoPath,
   onViewPhoto,
   onCancel,
   onSubmit,
 }: InsertModalProps) {
-  const [values, setValues] = useState<[string, string, string, string]>([
-    prefill?.date !== undefined ? prefill.date : todayIso(),
-    prefill?.merchant ?? "",
-    prefill?.category ?? "",
-    prefill?.amount ?? "",
-  ]);
+  const fields = useMemo(() => activeColumns(columns), [columns]);
+  const safeCategories = categories.length > 0 ? categories : DEFAULT_CATEGORIES;
+
+  const [values, setValues] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const col of fields) {
+      if (prefill?.[col.key] !== undefined) {
+        init[col.key] = prefill[col.key] ?? "";
+      } else if (col.type === "date" && mode === "manual") {
+        init[col.key] = todayIso();
+      } else {
+        init[col.key] = "";
+      }
+    }
+    return init;
+  });
+
+  const [activeIdx, setActiveIdx] = useState<number>(() => {
+    if (mode === "edit") return 0;
+    const firstEmpty = fields.findIndex((f) => !(values[f.key] ?? "").trim());
+    return firstEmpty >= 0 ? firstEmpty : 0;
+  });
+  const [error, setError] = useState<string | null>(null);
   const [previewLines, setPreviewLines] = useState<string[] | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -66,9 +92,7 @@ export function InsertModal({
 
     void renderTerminalPreview(photoPath, 38, 16)
       .then((lines) => {
-        if (!cancelled) {
-          setPreviewLines(lines);
-        }
+        if (!cancelled) setPreviewLines(lines);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -81,78 +105,31 @@ export function InsertModal({
     };
   }, [mode, photoPath]);
 
-  const initialFocus =
-    mode === "edit"
-      ? 0
-      : !prefill?.merchant
-        ? 1
-        : !prefill?.category
-          ? 2
-          : !prefill?.amount
-            ? 3
-            : 0;
+  const currentField = fields[activeIdx] ?? fields[0];
 
-  const [activeIdx, setActiveIdx] = useState<number>(initialFocus);
-  const [error, setError] = useState<string | null>(null);
-
-  const cycleCategory = (delta: number) => {
-    const current = values[2].trim().toLowerCase();
-    const idx = CATEGORIES.findIndex((c) => c.toLowerCase() === current);
+  const cycleCategory = (colKey: string, delta: number) => {
+    const current = (values[colKey] ?? "").trim().toLowerCase();
+    const idx = safeCategories.findIndex((c) => c.toLowerCase() === current);
     const nextIdx =
       idx === -1
         ? 0
-        : (idx + delta + CATEGORIES.length) % CATEGORIES.length;
-    setValues((prev) => {
-      const next = [...prev] as [string, string, string, string];
-      next[2] = CATEGORIES[nextIdx];
-      return next;
-    });
+        : (idx + delta + safeCategories.length) % safeCategories.length;
+    setValues((prev) => ({ ...prev, [colKey]: safeCategories[nextIdx] }));
     setError(null);
   };
 
   const validateAndSubmit = () => {
-    const date = values[0].trim();
-    if (mode === "manual" && !isValidIsoDate(date)) {
-      setError("Date must be in YYYY-MM-DD format.");
-      return;
+    try {
+      const row = validateRowInputs(values, fields, sourceFile, {
+        allowEmptyDate: mode === "edit",
+      });
+      if (rawOcr) {
+        row._raw_ocr = rawOcr;
+      }
+      onSubmit(row);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    if (mode === "edit" && date !== "" && !isValidIsoDate(date)) {
-      setError('Date must be YYYY-MM-DD (or leave blank "").');
-      return;
-    }
-
-    const merchant = cleanText(values[1]);
-    if (!merchant) {
-      setError("Merchant is required.");
-      return;
-    }
-
-    const category = cleanText(values[2]);
-    if (!category) {
-      setError("Category is required.");
-      return;
-    }
-
-    const trimmedAmount = values[3].trim();
-    if (!/^-?\d+(\.\d+)?$/.test(trimmedAmount)) {
-      setError(
-        "Amount must be a plain decimal number (e.g. 12.50), with no currency symbols.",
-      );
-      return;
-    }
-    const amount = Number(trimmedAmount);
-    if (!Number.isFinite(amount)) {
-      setError("Amount must be a finite number.");
-      return;
-    }
-
-    onSubmit({
-      date,
-      merchant,
-      category,
-      amount: normalizeAmount(amount),
-      source_file: sourceFile,
-    });
   };
 
   useInput((input, key) => {
@@ -162,19 +139,26 @@ export function InsertModal({
     }
 
     if (key.tab || key.downArrow) {
-      setActiveIdx((prev) => (key.shift ? (prev + 3) % 4 : (prev + 1) % 4));
+      setActiveIdx((prev) =>
+        key.shift
+          ? (prev - 1 + fields.length) % fields.length
+          : (prev + 1) % fields.length,
+      );
       setError(null);
       return;
     }
 
     if (key.upArrow) {
-      setActiveIdx((prev) => (prev + 3) % 4);
+      setActiveIdx((prev) => (prev - 1 + fields.length) % fields.length);
       setError(null);
       return;
     }
 
-    if (activeIdx === 2 && (key.leftArrow || key.rightArrow)) {
-      cycleCategory(key.rightArrow ? 1 : -1);
+    if (
+      currentField?.type === "category" &&
+      (key.leftArrow || key.rightArrow)
+    ) {
+      cycleCategory(currentField.key, key.rightArrow ? 1 : -1);
       return;
     }
 
@@ -184,7 +168,14 @@ export function InsertModal({
     }
 
     if ((key.ctrl && input === "s") || key.return) {
-      if (mode === "manual" && activeIdx < 3 && values[3].trim() === "" && !key.ctrl) {
+      const lastKey = fields[fields.length - 1]?.key;
+      if (
+        mode === "manual" &&
+        activeIdx < fields.length - 1 &&
+        lastKey &&
+        !(values[lastKey] ?? "").trim() &&
+        !key.ctrl
+      ) {
         setActiveIdx((prev) => prev + 1);
         setError(null);
         return;
@@ -193,32 +184,28 @@ export function InsertModal({
       return;
     }
 
+    if (!currentField) return;
+
     if (key.backspace || key.delete) {
-      setValues((prev) => {
-        const next = [...prev] as [string, string, string, string];
-        next[activeIdx] = next[activeIdx].slice(0, -1);
-        return next;
-      });
+      setValues((prev) => ({
+        ...prev,
+        [currentField.key]: (prev[currentField.key] ?? "").slice(0, -1),
+      }));
       setError(null);
       return;
     }
 
     if (key.ctrl && input === "u") {
-      setValues((prev) => {
-        const next = [...prev] as [string, string, string, string];
-        next[activeIdx] = "";
-        return next;
-      });
+      setValues((prev) => ({ ...prev, [currentField.key]: "" }));
       setError(null);
       return;
     }
 
     if (input && !key.ctrl && !key.meta) {
-      setValues((prev) => {
-        const next = [...prev] as [string, string, string, string];
-        next[activeIdx] += input;
-        return next;
-      });
+      setValues((prev) => ({
+        ...prev,
+        [currentField.key]: (prev[currentField.key] ?? "") + input,
+      }));
       setError(null);
     }
   });
@@ -235,34 +222,41 @@ export function InsertModal({
       <Box
         flexDirection="column"
         borderStyle="round"
-        borderColor="blue"
+        borderColor={THEME.cyan}
         paddingX={2}
         paddingY={1}
         flexGrow={1}
       >
-        <Text bold color="blue">
-          {heading}
+        <Text bold color={THEME.cyan}>
+          ◈ {heading}
         </Text>
+        {rawOcr && (
+          <Text color={THEME.muted}>
+            OCR ref: <Text color={THEME.amber}>{rawOcr}</Text>
+          </Text>
+        )}
         <Box height={1} />
 
-        {FIELDS.map((field, idx) => {
+        {fields.map((field, idx) => {
           const isActive = idx === activeIdx;
-          const val = values[idx];
+          const val = values[field.key] ?? "";
+          const suffix = field.type === "category" ? " (←/→)" : "";
           return (
-            <Box key={field.key} flexDirection="row" marginBottom={0}>
+            <Box key={field.key} flexDirection="row">
               <Box width={22}>
-                <Text color={isActive ? "blue" : "gray"} bold={isActive}>
+                <Text color={isActive ? THEME.cyan : THEME.muted} bold={isActive}>
                   {isActive ? "▸ " : "  "}
-                  {field.label}:
+                  {field.label}
+                  {suffix}:
                 </Text>
               </Box>
               <Box>
                 {val ? (
-                  <Text color="white">{val}</Text>
+                  <Text color={THEME.text}>{val}</Text>
                 ) : (
-                  <Text color="gray">{field.placeholder}</Text>
+                  <Text color={THEME.muted}>{placeholderFor(field)}</Text>
                 )}
-                {isActive && <Text color="blue">█</Text>}
+                {isActive && <Text color={THEME.cyan}>█</Text>}
               </Box>
             </Box>
           );
@@ -270,9 +264,9 @@ export function InsertModal({
 
         <Box height={1} />
         {error ? (
-          <Text color="red">{error}</Text>
+          <Text color={THEME.coral}>{error}</Text>
         ) : (
-          <Text color="gray">
+          <Text color={THEME.muted}>
             Tab/↑↓ Switch • ←/→ Category • {onViewPhoto ? "Ctrl+O Full Photo • " : ""}Ctrl+U Clear • Enter{" "}
             {mode === "edit" ? "Update Row" : "Save to CSV"} • Esc Cancel
           </Text>
@@ -283,16 +277,16 @@ export function InsertModal({
         <Box
           flexDirection="column"
           borderStyle="round"
-          borderColor="gray"
+          borderColor={THEME.border}
           paddingX={1}
         >
-          <Text bold color="gray">
-            Receipt Preview ({sourceFile})
+          <Text bold color={THEME.muted}>
+            ◈ Receipt Preview ({sourceFile})
           </Text>
           {previewError ? (
-            <Text color="red">{previewError}</Text>
+            <Text color={THEME.coral}>{previewError}</Text>
           ) : !previewLines ? (
-            <Text color="gray">Loading preview...</Text>
+            <Text color={THEME.muted}>Loading preview...</Text>
           ) : (
             <Box flexDirection="column">
               {previewLines.map((line, i) => (
@@ -300,7 +294,7 @@ export function InsertModal({
               ))}
             </Box>
           )}
-          <Text color="gray">Ctrl+O to zoom in Windows Photos</Text>
+          <Text color={THEME.muted}>Ctrl+O to zoom in Windows Photos</Text>
         </Box>
       )}
     </Box>

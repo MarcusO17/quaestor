@@ -1,6 +1,8 @@
+import path from "node:path";
 import { useState } from "react";
 import { Box, Text, useInput } from "ink";
 import type { UserSettings } from "../settings.js";
+import { THEME } from "./theme.js";
 
 export type HomeAction =
   | "pick_images"
@@ -14,9 +16,22 @@ export type HomeAction =
 interface HomeScreenProps {
   dir: string;
   settings: UserSettings;
+  llmStatus: "idle" | "starting" | "ready" | "error";
   disabled: boolean;
   onAction: (action: HomeAction) => void;
 }
+
+const BANNER = [
+  "   .g8\"\"8q.                                         mm                    ",
+  " .dP'    `YM.                                       MM                    ",
+  " dM'      `MM `7MM  `7MM   ,6\"Yb.  .gP\"Ya  ,pP\"Ybd mmMMmm  ,pW\"Wq.`7Mb,od8",
+  " MM        MM   MM    MM  8)   MM ,M'   Yb 8I   `\"   MM   6W'   `Wb MM' \"'",
+  " MM.      ,MP   MM    MM   ,pm9MM 8M\"\"\"\"\"\" `YMMMa.   MM   8M     M8 MM    ",
+  " `Mb.    ,dP'   MM    MM  8M   MM YM.    , L.   I8   MM   YA.   ,A9 MM    ",
+  "   `\"bmmd\"'     `Mbod\"YML.`Moo9^Yo.`Mbmmd' M9mmmP'   `Mbmo `Ybmd9'.JMML.  ",
+  "       MMb                                                                ",
+  "        `bood'                                                            ",
+];
 
 const MENU_ITEMS: ReadonlyArray<{
   action: HomeAction;
@@ -51,8 +66,8 @@ const MENU_ITEMS: ReadonlyArray<{
   {
     action: "settings",
     key: "s",
-    label: "Settings",
-    desc: "Change OCR model, port, llama-server path, CSV output",
+    label: "Settings & Models",
+    desc: "Pick HF or local GGUF model, port, server binary, CSV path",
   },
   {
     action: "quit",
@@ -65,6 +80,7 @@ const MENU_ITEMS: ReadonlyArray<{
 export function HomeScreen({
   dir,
   settings,
+  llmStatus,
   disabled,
   onAction,
 }: HomeScreenProps) {
@@ -97,66 +113,93 @@ export function HomeScreen({
     { isActive: !disabled },
   );
 
+  const modelDisplay = settings.model.toLowerCase().endsWith(".gguf")
+    ? path.basename(settings.model)
+    : settings.model;
+
+  const llmBadgeColor =
+    llmStatus === "ready"
+      ? THEME.emerald
+      : llmStatus === "error"
+        ? THEME.coral
+        : llmStatus === "starting"
+          ? THEME.amber
+          : THEME.muted;
+
+  const llmBadgeText =
+    llmStatus === "ready"
+      ? "[Ready]"
+      : llmStatus === "starting"
+        ? "[Starting]"
+        : llmStatus === "error"
+          ? "[Error]"
+          : "[Idle]";
+
   return (
     <Box flexDirection="column" gap={1}>
-      <Box
-        flexDirection="column"
-        borderStyle="round"
-        borderColor="blue"
-        paddingX={2}
-        paddingY={1}
-      >
-        <Text bold color="blue">
-          Welcome to photo2xl
-        </Text>
-        <Text color="gray">
-          Receipt & table photo OCR to CSV for Excel Power Query
-        </Text>
+      {/* Monathena-style sleek banner + metadata */}
+      <Box flexDirection="column" paddingX={1}>
+        {BANNER.map((line, i) => (
+          <Text key={i} color={THEME.cyan}>
+            {line}
+          </Text>
+        ))}
 
-        <Box flexDirection="column" marginTop={1}>
-          {MENU_ITEMS.map((item, idx) => {
-            const active = idx === selectedIdx;
-            return (
-              <Box key={item.action} justifyContent="space-between">
-                <Text color={active ? "blue" : "white"} bold={active}>
-                  {active ? "▸ " : "  "}[{item.key}] {item.label}
-                </Text>
-                <Text color="gray">  {item.desc}</Text>
-              </Box>
-            );
-          })}
+        <Box marginTop={1} flexDirection="column">
+          <Text color={THEME.border}>
+            ──────────────────────────────────────────────────────────────────────────
+          </Text>
+          <Text>
+            <Text color={THEME.cyan}>◈ Output </Text>
+            <Text color={THEME.text} bold>
+              {settings.outputCsv}
+            </Text>
+            <Text color={THEME.muted}>  •  Folder: </Text>
+            <Text color={THEME.text}>{dir}</Text>
+            <Text color={THEME.muted}>  •  Cache: </Text>
+            <Text color={settings.useCache ? THEME.emerald : THEME.amber}>
+              {settings.useCache ? "[ON]" : "[OFF]"}
+            </Text>
+          </Text>
+          <Text>
+            <Text color={THEME.cyan}>◈ Model  </Text>
+            <Text color={THEME.amber}>{modelDisplay}</Text>
+            <Text> </Text>
+            <Text color={llmBadgeColor}>{llmBadgeText}</Text>
+          </Text>
+          <Text>
+            <Text color={THEME.cyan}>◈ Server </Text>
+            <Text color={THEME.muted}>
+              {settings.serverBin} (port {settings.port})
+            </Text>
+          </Text>
+          <Text color={THEME.border}>
+            ──────────────────────────────────────────────────────────────────────────
+          </Text>
         </Box>
       </Box>
 
+      {/* Navigation menu */}
       <Box
         flexDirection="column"
         borderStyle="round"
-        borderColor="gray"
+        borderColor={THEME.border}
         paddingX={2}
+        paddingY={1}
       >
-        <Text bold color="gray">
-          Active Configuration
-        </Text>
-        <Text>
-          <Text color="gray">Model:   </Text>
-          <Text color="green">{settings.model}</Text>
-        </Text>
-        <Text>
-          <Text color="gray">Server:  </Text>
-          <Text color="white">
-            {settings.serverBin} (port {settings.port})
-          </Text>
-        </Text>
-        <Text>
-          <Text color="gray">Output:  </Text>
-          <Text color="white">{settings.outputCsv}</Text>
-          <Text color="gray">  •  Folder: </Text>
-          <Text color="white">{dir}</Text>
-          <Text color="gray">  •  Cache: </Text>
-          <Text color={settings.useCache ? "blue" : "yellow"}>
-            {settings.useCache ? "ON" : "OFF"}
-          </Text>
-        </Text>
+        {MENU_ITEMS.map((item, idx) => {
+          const active = idx === selectedIdx;
+          return (
+            <Box key={item.action} justifyContent="space-between">
+              <Text color={active ? THEME.cyan : THEME.text} bold={active}>
+                {active ? "▸ " : "  "}
+                <Text color={active ? THEME.amber : THEME.muted}>[{item.key}]</Text>{" "}
+                {item.label}
+              </Text>
+              <Text color={THEME.muted}>  {item.desc}</Text>
+            </Box>
+          );
+        })}
       </Box>
     </Box>
   );

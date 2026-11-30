@@ -1,18 +1,20 @@
 import fs from "node:fs";
 import sharp from "sharp";
+import { isPdfFile, renderPdfPageToPng } from "./pdf.js";
 
 const previewCache = new Map<string, string[]>();
 
 /**
- * Renders an image into 24-bit TrueColor Unicode half-block (`▀`) ANSI lines
- * suitable for inline display inside an Ink `<Text>` panel.
+ * Renders an image (or specific 1-based PDF page) into 24-bit TrueColor Unicode
+ * half-block (`▀`) ANSI lines suitable for inline display inside an Ink `<Text>` panel.
  */
 export async function renderTerminalPreview(
   filePath: string,
   maxCols = 38,
   maxRows = 16,
+  pdfPage = 1,
 ): Promise<string[]> {
-  const cacheKey = `${filePath}|${maxCols}x${maxRows}`;
+  const cacheKey = `${filePath}|p${pdfPage}|${maxCols}x${maxRows}`;
   const cached = previewCache.get(cacheKey);
   if (cached) {
     return cached;
@@ -23,7 +25,11 @@ export async function renderTerminalPreview(
   }
 
   const maxPixelHeight = maxRows * 2;
-  const { data, info } = await sharp(filePath)
+  const input: string | Buffer = isPdfFile(filePath)
+    ? renderPdfPageToPng(filePath, pdfPage, 120)
+    : filePath;
+
+  const { data, info } = await sharp(input)
     .rotate()
     .resize({
       width: maxCols,

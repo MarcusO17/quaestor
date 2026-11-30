@@ -60,7 +60,7 @@ export function PathModal({
       }
 
       setError(
-        "Path must be an existing folder or supported image (.jpg, .png, .webp, .gif, .bmp).",
+        "Path must be an existing folder or supported file (.jpg, .png, .webp, .gif, .bmp, .pdf).",
       );
       return;
     }
