@@ -1,0 +1,228 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { Command } from "commander";
+import { render } from "ink";
+import * as exporter from "./exporter.js";
+import { type BudgetRow, newManualRow, todayIso } from "./schema.js";
+import { loadSettings, type UserSettings } from "./settings.js";
+import { App } from "./ui/App.js";
+import { collectInputImages, runBatch } from "./worker.js";
+
+const savedSettings = loadSettings();
+const program = new Command();
+
+program
+  .name("photo2xl")
+  .description(
+    "Batch-convert receipt & table photos into inbox.csv for Excel Power Query, with instant manual entry.",
+  )
+  .version("0.1.0")
+  .argument("[target]", "Target folder or image file (skips Home straight to Picker)")
+  .option("--dir <path>", "Directory to scan for photos", ".")
+  .option("-o, --output <path>", "Output CSV file path")
+  .option("--cache <path>", "Checkpoint cache path")
+  .option("--port <number>", "Port for on-demand llama-server")
+  .option("--model <repo>", "HuggingFace GGUF model for llama-server -hf")
+  .option("--server-bin <path>", "Path to llama-server executable")
+  .option("--fresh", "Ignore checkpoint cache and re-run OCR", false)
+  .action((target: string | undefined, opts) => {
+    const settings = mergeCliSettings(savedSettings, opts);
+    const { resolvedDir, preselectFile } = resolveTarget(target, opts.dir);
+
+    render(
+      <App
+        config={{
+          dir: resolvedDir,
+          preselectFile,
+          settings,
+          startScreen: target ? "picker" : "home",
+        }}
+      />,
+    );
+  });
+
+program
+  .command("run [inputs...]")
+  .description("Run headless batch OCR extraction and append directly to inbox.csv")
+  .action(async (inputs: string[]) => {
+    const opts = program.opts();
+    const settings = mergeCliSettings(savedSettings, opts);
+
+    const targets = inputs.length > 0 ? inputs : [opts.dir];
+    const files = collectInputImages(targets);
+    if (files.length === 0) {
+      console.error("No supported image files found.");
+      process.exitCode = 0;
+      return;
+    }
+
+    console.error(`Processing ${files.length} image(s) with ${settings.model}...`);
+
+    const controller = new AbortController();
+    const onSigInt = () => controller.abort();
+    process.once("SIGINT", onSigInt);
+
+    const extractedRows: BudgetRow[] = [];
+    let fatal = false;
+    let hadFailures = false;
+
+    await runBatch(
+      {
+        files,
+        cachePath: settings.cachePath,
+        useCache: settings.useCache,
+        serverConfig: {
+          binary: settings.serverBin,
+          model: settings.model,
+          port: settings.port,
+          startupTimeoutMs: 180_000,
+        },
+      },
+      (ev) => {
+        switch (ev.type) {
+          case "server_starting":
+            console.error("Starting on-demand llama-server...");
+            break;
+          case "server_ready":
+            console.error("llama-server is healthy and ready.");
+            break;
+          case "processing_file":
+            console.error(`[${ev.index + 1}/${ev.total}] Processing ${ev.filename}...`);
+            break;
+          case "file_succeeded":
+            console.error(
+              `  [${ev.fromCache ? "cached" : "ocr"}] ${ev.filename} -> ${ev.rows.length} row(s)`,
+            );
+            extractedRows.push(...ev.rows);
+            break;
+          case "file_failed":
+            hadFailures = true;
+            console.error(`  [error] ${ev.filename}: ${ev.error}`);
+            break;
+          case "batch_finished":
+            console.error(
+              `Batch finished: ${ev.succeeded}/${ev.totalFiles} succeeded, ${ev.failed} failed${
+                ev.cancelled ? " (cancelled)" : ""
+              }`,
+            );
+            break;
+          case "fatal_error":
+            fatal = true;
+            console.error(`Fatal error: ${ev.error}`);
+            break;
+        }
+      },
+      controller.signal,
+    );
+
+    process.removeListener("SIGINT", onSigInt);
+
+    if (fatal) {
+      process.exitCode = 1;
+      return;
+    }
+
+    if (extractedRows.length === 0) {
+      console.error(`No rows extracted; ${settings.outputCsv} was not modified.`);
+    } else {
+      const count = exporter.appendRows(settings.outputCsv, extractedRows);
+      console.log(`Appended ${count} row(s) to ${settings.outputCsv}.`);
+    }
+
+    if (hadFailures) {
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command("add")
+  .description("Instant manual entry (never spawns llama-server)")
+  .option("-d, --date <YYYY-MM-DD>", "Transaction date (defaults to today)")
+  .option("-m, --merchant <name>", "Merchant or payee name")
+  .option("-c, --category <name>", "Expense category")
+  .option("-a, --amount <number>", "Plain decimal amount")
+  .action((cmdOpts) => {
+    const opts = program.opts();
+    const settings = mergeCliSettings(savedSettings, opts);
+
+    if (cmdOpts.merchant && cmdOpts.category && cmdOpts.amount) {
+      try {
+        const row = newManualRow(
+          cmdOpts.date ?? todayIso(),
+          cmdOpts.merchant,
+          cmdOpts.category,
+          cmdOpts.amount,
+        );
+        exporter.appendRows(settings.outputCsv, [row]);
+        console.log(
+          `Appended manual entry: ${row.date} | ${row.merchant} | ${row.category} | ${row.amount.toFixed(2)} -> ${settings.outputCsv}`,
+        );
+      } catch (err) {
+        console.error(
+          `Validation error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    render(
+      <App
+        config={{
+          dir: opts.dir,
+          settings,
+          startScreen: "insert",
+          prefillInsert: {
+            date: cmdOpts.date,
+            merchant: cmdOpts.merchant,
+            category: cmdOpts.category,
+            amount: cmdOpts.amount,
+          },
+        }}
+      />,
+    );
+  });
+
+function mergeCliSettings(
+  base: UserSettings,
+  opts: Record<string, unknown>,
+): UserSettings {
+  return {
+    model: typeof opts.model === "string" ? opts.model : base.model,
+    port:
+      typeof opts.port === "string" && Number.isInteger(Number(opts.port))
+        ? Number(opts.port)
+        : base.port,
+    serverBin:
+      typeof opts.serverBin === "string" ? opts.serverBin : base.serverBin,
+    outputCsv: typeof opts.output === "string" ? opts.output : base.outputCsv,
+    cachePath: typeof opts.cache === "string" ? opts.cache : base.cachePath,
+    useCache: opts.fresh ? false : base.useCache,
+  };
+}
+
+function resolveTarget(
+  target: string | undefined,
+  fallbackDir: string,
+): { resolvedDir: string; preselectFile?: string } {
+  if (!target) {
+    return { resolvedDir: fallbackDir };
+  }
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+      return {
+        resolvedDir: path.dirname(target) || ".",
+        preselectFile: target,
+      };
+    }
+  } catch {
+    // Fall through
+  }
+  return { resolvedDir: target };
+}
+
+program.parseAsync(process.argv).catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

@@ -1,0 +1,28 @@
+{
+  "name": "photo2xl",
+  "version": "0.1.0",
+  "description": "Ink TUI & CLI for batch-converting receipt/table photos into inbox.csv for Excel Power Query, with instant manual entry",
+  "type": "module",
+  "bin": {
+    "photo2xl": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test dist/*.test.js",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "commander": "^14.0.0",
+    "ink": "^6.0.0",
+    "react": "^19.0.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.8.0"
+  }
+}

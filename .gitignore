@@ -1,0 +1,5 @@
+/node_modules
+/dist
+inbox.csv
+.photo2xl_cache.jsonl
+.photo2xl_settings.json
