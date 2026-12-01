@@ -42,6 +42,8 @@ export const DEFAULT_CATEGORIES: string[] = [
   "Other",
 ];
 
+export const TRANSACTION_TYPES = ["Expenses", "Income", "Savings"] as const;
+
 export const DEFAULT_COLUMNS: ColumnSpec[] = [
   {
     key: "date",
@@ -52,11 +54,10 @@ export const DEFAULT_COLUMNS: ColumnSpec[] = [
     enabled: true,
   },
   {
-    key: "merchant",
-    label: "Merchant",
+    key: "type",
+    label: "Type",
     type: "string",
-    description:
-      "Clean, concise store or payee name (strip branch codes, Sdn Bhd / LLC suffixes, and addresses).",
+    description: "Transaction type: Expenses, Income, or Savings.",
     enabled: true,
   },
   {
@@ -75,11 +76,12 @@ export const DEFAULT_COLUMNS: ColumnSpec[] = [
     enabled: true,
   },
   {
-    key: "type",
-    label: "Type",
+    key: "details",
+    label: "Details",
     type: "string",
-    description: "Transaction type: Expenses, Income, Savings, or Transfer.",
-    enabled: false,
+    description:
+      'Format as "Merchant - Inferred Description" (e.g. "Shell Petrol - Fuel", "McDonald\'s - Meal", "TNB - Electricity Bill"). Strip branch codes, reference numbers, Sdn Bhd / LLC suffixes, and addresses.',
+    enabled: true,
   },
   {
     key: "fund",
@@ -106,6 +108,10 @@ export function activeColumns(columns: ColumnSpec[]): ColumnSpec[] {
 /**
  * Dynamically builds the strict JSON Schema enforced by `llama-server` based on
  * the user's enabled columns and categories.
+ *
+ * Orders fields in LLM generation order (`raw_ocr` -> `date` -> `amount` -> `details`
+ * -> `type` -> `category`) so the model decodes merchant/amount before classifying,
+ * while CSV/Review still follow the user's configured column order.
  */
 export function buildJsonSchema(
   columns: ColumnSpec[] = DEFAULT_COLUMNS,
@@ -122,7 +128,18 @@ export function buildJsonSchema(
   };
   const required: string[] = ["raw_ocr"];
 
-  for (const col of enabled) {
+  // Sort into optimal left-to-right LLM generation order without mutating `columns`
+  const rank = (col: ColumnSpec): number => {
+    if (col.type === "date") return 1;
+    if (col.type === "number") return 2;
+    if (col.key === "details" || col.key === "merchant") return 3;
+    if (col.key === "type") return 4;
+    if (col.type === "category") return 5;
+    return 6;
+  };
+  const ordered = [...enabled].sort((a, b) => rank(a) - rank(b));
+
+  for (const col of ordered) {
     required.push(col.key);
     switch (col.type) {
       case "date":
@@ -147,10 +164,17 @@ export function buildJsonSchema(
         };
         break;
       default:
-        properties[col.key] = {
-          type: "string",
-          description: col.description,
-        };
+        properties[col.key] =
+          col.key === "type"
+            ? {
+                type: "string",
+                enum: TRANSACTION_TYPES,
+                description: col.description,
+              }
+            : {
+                type: "string",
+                description: col.description,
+              };
         break;
     }
   }
@@ -197,13 +221,50 @@ export function resolvePromptProfile(
   return "bank_account";
 }
 
+export interface FewShotExample {
+  details: string;
+  amount: number;
+  type: string;
+  category: string;
+}
+
 export interface PromptBuildOptions {
   paddlePrefix?: boolean;
   documentKind?: DocumentKind;
   profile?: Exclude<PromptProfileId, "auto">;
   inputMode?: "image" | "text";
   personalRules?: string[];
+  categoryHints?: Record<string, string>;
+  examples?: FewShotExample[];
   customNote?: string;
+}
+
+function formatCategoryRule(
+  colKey: string,
+  categories: string[],
+  hints?: Record<string, string>,
+): string {
+  const hintEntries = categories
+    .map((cat) => {
+      const h = hints?.[cat]?.trim();
+      return h ? `  - ${cat}: ${h}` : null;
+    })
+    .filter((x): x is string => x !== null);
+
+  if (hintEntries.length > 0) {
+    return `\`${colKey}\`: Pick the BEST matching category from ONLY [${categories.join(", ")}]. Use these definitions:\n${hintEntries.join("\n")}`;
+  }
+  return `\`${colKey}\`: Infer the BEST matching category from this list ONLY: [${categories.join(", ")}]. Do NOT default everything to Bills—classify restaurants/cafes -> Food, petrol/parking/Grab/tolls -> Transport, TNB/water/telco -> Utilities, supermarkets -> Groceries, retail/malls -> Shopping, pharmacy/clinic -> Health, insurance/subscriptions -> Bills.`;
+}
+
+function formatTypeRule(profile: Exclude<PromptProfileId, "auto">): string {
+  if (profile === "credit_card" || profile === "receipt") {
+    return "`type`: Pick ONLY one of [Expenses, Income, Savings]. For credit card purchases and receipts, use `Expenses`.";
+  }
+  if (profile === "bank_account") {
+    return "`type`: Pick ONLY one of [Expenses, Income, Savings]. Rules: Debit/Withdrawal/QR/FPX spend -> `Expenses` (EXCEPT transfers to savings/FD/ASB/EPF/investment/Sinking Fund -> `Savings`); Credit/Deposit/Salary/Dividend/Refund -> `Income`.";
+  }
+  return "`type`: Pick ONLY one of [Expenses, Income, Savings].";
 }
 
 /**
@@ -228,6 +289,8 @@ export function buildRefineRowsPrompt(
   columns: ColumnSpec[] = DEFAULT_COLUMNS,
   categories: string[] = DEFAULT_CATEGORIES,
   personalRules: string[] = [],
+  categoryHints?: Record<string, string>,
+  examples?: FewShotExample[],
 ): string {
   const enabled = activeColumns(columns);
   const safeCategories = categories.length > 0 ? categories : DEFAULT_CATEGORIES;
@@ -245,12 +308,14 @@ export function buildRefineRowsPrompt(
   for (const col of enabled) {
     if (col.type === "category") {
       lines.push(
-        `${ruleNum}. \`${col.key}\`: Re-classify accurately using ONLY this list: [${safeCategories.join(", ")}]. Do NOT default everything to Bills—classify restaurants/cafes -> Food, petrol/parking/Grab/tolls -> Transport, TNB/water/telco -> Utilities, supermarkets -> Groceries, retail/malls -> Shopping, pharmacy/clinic -> Health, insurance/subscriptions -> Bills.`,
+        `${ruleNum}. ${formatCategoryRule(col.key, safeCategories, categoryHints)}`,
       );
-    } else if (col.key === "merchant") {
+    } else if (col.key === "details" || col.key === "merchant") {
       lines.push(
-        `${ruleNum}. \`merchant\`: Clean and enrich into a clear, readable merchant name using \`raw_ocr\` (e.g. "SHELL-RADZI SAN BAYAN" -> "Shell Petrol", "TNB-(RPS) 22041..." -> "TNB Electricity", "MCDONALDS-DESA U" -> "McDonald's", "MTRUSTEE BERHAD - QUEE" -> "Queensbay Mall Parking"). Strip reference numbers, terminal IDs, city/state codes, and Sdn Bhd / LLC suffixes.`,
+        `${ruleNum}. \`${col.key}\`: Clean and enrich into "Merchant - Inferred Description" using \`raw_ocr\` (e.g. "SHELL-RADZI SAN BAYAN" -> "Shell Petrol - Fuel", "TNB-(RPS) 22041..." -> "TNB - Electricity Bill", "MCDONALDS-DESA U" -> "McDonald's - Meal", "MTRUSTEE BERHAD - QUEE" -> "Queensbay Mall - Parking"). Strip reference numbers, terminal IDs, city/state codes, and Sdn Bhd / LLC suffixes.`,
       );
+    } else if (col.key === "type") {
+      lines.push(`${ruleNum}. ${formatTypeRule("bank_account")}`);
     } else {
       lines.push(`${ruleNum}. \`${col.key}\`: ${col.description}`);
     }
@@ -262,6 +327,15 @@ export function buildRefineRowsPrompt(
     lines.push("", "Personal Rules:");
     for (const rule of cleanedRules) {
       lines.push(`- ${rule}`);
+    }
+  }
+
+  if (examples && examples.length > 0) {
+    lines.push("", "Past Verified Examples from inbox.csv (match this style):");
+    for (const ex of examples) {
+      lines.push(
+        `- "${ex.details}" (${ex.amount.toFixed(2)}) -> ${ex.type} | ${ex.category}`,
+      );
     }
   }
 
@@ -340,16 +414,18 @@ export function buildExtractionPrompt(
   for (const col of enabled) {
     if (col.type === "category") {
       lines.push(
-        `${ruleNum}. \`${col.key}\`: Infer the BEST matching category from this list ONLY: [${safeCategories.join(", ")}]. Do NOT default everything to Bills—classify accurately (e.g. restaurants/cafes/McDonald's -> Food; supermarkets/mart -> Groceries; petrol/Shell/Petronas/Grab/parking/tolls -> Transport; TNB/water/internet/telco -> Utilities; retail/Adidas/mall shops -> Shopping; pharmacy/clinic -> Health; cinema/games -> Entertainment; insurance/subscriptions -> Bills).`,
+        `${ruleNum}. ${formatCategoryRule(col.key, safeCategories, options?.categoryHints)}`,
       );
     } else if (isStatement && col.key === "date") {
       lines.push(
         `${ruleNum}. \`date\`: Format strictly as YYYY-MM-DD. Read the Statement Date/Period at the top of the page to get the year, then convert each row's DD/MM or DD MMM date into YYYY-MM-DD (return "" only if no date exists).`,
       );
-    } else if (isStatement && col.key === "merchant") {
+    } else if (isStatement && (col.key === "details" || col.key === "merchant")) {
       lines.push(
-        `${ruleNum}. \`merchant\`: Infer a clean, human-readable merchant/description from \`raw_ocr\` (e.g. "SHELL-RADZI SAN BAYAN" -> "Shell Petrol", "TNB-(RPS) 22041..." -> "TNB Electricity", "MCDONALDS-DESA U" -> "McDonald's", "GOOGLE*GOOGLE*ONE" -> "Google One"). Strip banking prefixes (DUITNOW QR, FPX, IBG, POS DEBIT, MYDEBIT, RPP), reference numbers, terminal IDs, city/state names, and Sdn Bhd / LLC suffixes.`,
+        `${ruleNum}. \`${col.key}\`: Infer "Merchant - Inferred Description" from \`raw_ocr\` (e.g. "SHELL-RADZI SAN BAYAN" -> "Shell Petrol - Fuel", "TNB-(RPS) 22041..." -> "TNB - Electricity Bill", "MCDONALDS-DESA U" -> "McDonald's - Meal", "GOOGLE*GOOGLE*ONE" -> "Google One - Cloud Storage"). Strip banking prefixes (DUITNOW QR, FPX, IBG, POS DEBIT, MYDEBIT, RPP), reference numbers, terminal IDs, city/state names, and Sdn Bhd / LLC suffixes.`,
       );
+    } else if (col.key === "type") {
+      lines.push(`${ruleNum}. ${formatTypeRule(profile)}`);
     } else if (isStatement && col.key === "amount") {
       lines.push(
         `${ruleNum}. \`amount\`: Plain positive decimal number from the Debit/Transaction column (NOT the running Balance column). Strip currency symbols (RM, $, etc.), commas, and DR/CR suffixes. Use 0.0 if unreadable.`,
@@ -372,6 +448,16 @@ export function buildExtractionPrompt(
     lines.push("", "Personal Rules:");
     for (const rule of personalRules) {
       lines.push(`- ${rule}`);
+    }
+  }
+
+  const examples = options?.examples ?? [];
+  if (examples.length > 0) {
+    lines.push("", "Past Verified Examples from inbox.csv (match this style):");
+    for (const ex of examples) {
+      lines.push(
+        `- "${ex.details}" (${ex.amount.toFixed(2)}) -> ${ex.type} | ${ex.category}`,
+      );
     }
   }
 
@@ -439,9 +525,12 @@ const STATEMENT_NOISE_PATTERN =
  * Returns true if an extracted bank-statement row is boilerplate (e.g. Previous/New Balance).
  */
 export function isStatementNoiseRow(row: BudgetRow): boolean {
-  const merchant = String(row.merchant ?? "").trim();
+  const detailsOrMerchant = String(row.details ?? row.merchant ?? "").trim();
   const rawOcr = String(row._raw_ocr ?? "").trim();
-  if (STATEMENT_NOISE_PATTERN.test(merchant) || STATEMENT_NOISE_PATTERN.test(rawOcr)) {
+  if (
+    STATEMENT_NOISE_PATTERN.test(detailsOrMerchant) ||
+    STATEMENT_NOISE_PATTERN.test(rawOcr)
+  ) {
     return true;
   }
   return false;
@@ -489,7 +578,16 @@ export function toBudgetRow(
       }
       default: {
         const text = cleanText(String(val ?? ""));
-        row[col.key] = col.key === "merchant" && !text ? "Unknown" : text;
+        if (col.key === "type") {
+          const matchedType = TRANSACTION_TYPES.find(
+            (t) => t.toLowerCase() === text.toLowerCase(),
+          );
+          row[col.key] = matchedType ?? "Expenses";
+        } else if ((col.key === "details" || col.key === "merchant") && !text) {
+          row[col.key] = "Unknown";
+        } else {
+          row[col.key] = text;
+        }
         break;
       }
     }
@@ -543,10 +641,20 @@ export function validateRowInputs(
       }
       default: {
         const text = cleanText(raw);
-        if (col.key === "merchant" && !text) {
+        if ((col.key === "details" || col.key === "merchant") && !text) {
           throw new Error(`${col.label} is required.`);
         }
-        row[col.key] = text;
+        if (col.key === "type") {
+          const matchedType = TRANSACTION_TYPES.find(
+            (t) => t.toLowerCase() === text.toLowerCase(),
+          );
+          if (!matchedType) {
+            throw new Error("Type must be Expenses, Income, or Savings.");
+          }
+          row[col.key] = matchedType;
+        } else {
+          row[col.key] = text;
+        }
         break;
       }
     }
@@ -557,16 +665,18 @@ export function validateRowInputs(
 
 export function newManualRow(
   dateRaw: string,
-  merchantRaw: string,
+  detailsRaw: string,
   categoryRaw: string,
   amountRaw: string,
+  typeRaw = "Expenses",
 ): BudgetRow {
   return validateRowInputs(
     {
       date: dateRaw,
-      merchant: merchantRaw,
+      type: typeRaw,
       category: categoryRaw,
       amount: amountRaw,
+      details: detailsRaw,
     },
     DEFAULT_COLUMNS.filter((c) => c.enabled),
     "manual",

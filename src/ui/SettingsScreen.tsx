@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
+import { pickFolderDialog } from "../dialog.js";
 import {
   buildExtractionPrompt,
   type ColumnSpec,
@@ -35,6 +36,7 @@ const GENERAL_FIELDS = [
   { key: "model", label: "Pass 1 Vision (←/→)" },
   { key: "enableRefine", label: "Auto Refine/Enrich" },
   { key: "refineModel", label: "Pass 2 Model (←/→)" },
+  { key: "defaultDir", label: "Default Folder (Ctrl+O)" },
   { key: "port", label: "Server Port" },
   { key: "serverBin", label: "llama-server Binary" },
   { key: "outputCsv", label: "Output CSV" },
@@ -68,21 +70,28 @@ export function SettingsScreen({
   const [model, setModel] = useState(settings.model);
   const [enableRefine, setEnableRefine] = useState(settings.enableRefine);
   const [refineModel, setRefineModel] = useState(settings.refineModel);
+  const [defaultDir, setDefaultDir] = useState(settings.defaultDir);
   const [port, setPort] = useState(String(settings.port));
   const [serverBin, setServerBin] = useState(settings.serverBin);
   const [outputCsv, setOutputCsv] = useState(settings.outputCsv);
   const [useCache, setUseCache] = useState(settings.useCache);
   const [generalIdx, setGeneralIdx] = useState(0);
   const [pickingFor, setPickingFor] = useState<null | "vision" | "refine">(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
   const [modelPickerIdx, setModelPickerIdx] = useState(0);
 
   // Categories state
   const [categories, setCategories] = useState<string[]>([
     ...settings.categories,
   ]);
+  const [categoryHints, setCategoryHints] = useState<Record<string, string>>(
+    () => ({ ...settings.categoryHints }),
+  );
   const [catIdx, setCatIdx] = useState(0);
   const [addingCat, setAddingCat] = useState(false);
   const [newCatInput, setNewCatInput] = useState("");
+  const [editingHint, setEditingHint] = useState(false);
+  const [hintInput, setHintInput] = useState("");
 
   // Columns state
   const [columns, setColumns] = useState<ColumnSpec[]>(() =>
@@ -165,18 +174,21 @@ export function SettingsScreen({
       model: trimmedModel,
       enableRefine,
       refineModel: trimmedRefine,
+      defaultDir: defaultDir.trim().replace(/^["']|["']$/g, ""),
       port: parsedPort,
       serverBin: trimmedBin,
       outputCsv: trimmedCsv,
       useCache,
       categories,
+      categoryHints,
       columns,
       promptProfile,
       personalRules,
     });
   };
 
-  useInput((input, key) => {
+  useInput(
+    (input, key) => {
     // Sub-modal: Model Picker
     if (pickingFor) {
       const list = pickingFor === "vision" ? visionChoices : refineChoices;
@@ -195,6 +207,36 @@ export function SettingsScreen({
           else setRefineModel(chosen.id);
         }
         setPickingFor(null);
+      }
+      return;
+    }
+
+    // Sub-modal: Edit Category Hint
+    if (editingHint) {
+      const targetCat = categories[catIdx];
+      if (key.escape) {
+        setEditingHint(false);
+        setHintInput("");
+        setError(null);
+      } else if (key.return) {
+        if (targetCat) {
+          setCategoryHints((prev) => {
+            const next = { ...prev };
+            const cleaned = hintInput.trim();
+            if (cleaned) next[targetCat] = cleaned;
+            else delete next[targetCat];
+            return next;
+          });
+        }
+        setEditingHint(false);
+        setHintInput("");
+        setError(null);
+      } else if (key.ctrl && input === "u") {
+        setHintInput("");
+      } else if (key.backspace || key.delete) {
+        setHintInput((s) => s.slice(0, -1));
+      } else if (input && !key.ctrl && !key.meta) {
+        setHintInput((s) => s + input);
       }
       return;
     }
@@ -451,7 +493,24 @@ export function SettingsScreen({
           return;
         }
       }
-      if (generalIdx === 6) {
+      if (generalIdx === 3 && key.ctrl && input === "o") {
+        setDialogOpen(true);
+        void pickFolderDialog(defaultDir || undefined)
+          .then((selected) => {
+            if (selected) {
+              setDefaultDir(selected);
+              setError(null);
+            }
+          })
+          .catch((err) => {
+            setError(err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            setDialogOpen(false);
+          });
+        return;
+      }
+      if (generalIdx === 7) {
         if (input === " " || key.leftArrow || key.rightArrow) {
           setUseCache((v) => !v);
           setError(null);
@@ -463,6 +522,7 @@ export function SettingsScreen({
         setModel,
         null,
         setRefineModel,
+        setDefaultDir,
         setPort,
         setServerBin,
         setOutputCsv,
@@ -498,6 +558,13 @@ export function SettingsScreen({
         setAddingCat(true);
         setNewCatInput("");
         setError(null);
+      } else if (input === "h") {
+        const targetCat = categories[catIdx];
+        if (targetCat) {
+          setHintInput(categoryHints[targetCat] ?? "");
+          setEditingHint(true);
+          setError(null);
+        }
       } else if (input === "d" || key.delete || key.backspace) {
         if (categories.length <= 1) {
           setError("Must keep at least 1 category.");
@@ -614,7 +681,7 @@ export function SettingsScreen({
         trySave();
       }
     }
-  });
+  }, { isActive: !dialogOpen });
 
   if (pickingFor) {
     const list = pickingFor === "vision" ? visionChoices : refineChoices;
@@ -668,6 +735,7 @@ export function SettingsScreen({
       ? "ON (run Pass 2 automatically after extraction)"
       : "OFF (single-pass; still available via [r] in Review)",
     refineModel,
+    defaultDir || "(auto: Downloads / Pictures)",
     port,
     serverBin,
     outputCsv,
@@ -679,6 +747,7 @@ export function SettingsScreen({
         profile: promptProfile === "auto" ? "credit_card" : promptProfile,
         inputMode: "text",
         personalRules,
+        categoryHints,
       })
     : "";
 
@@ -732,7 +801,7 @@ export function SettingsScreen({
                         ? enableRefine
                           ? THEME.emerald
                           : THEME.amber
-                        : idx === 6
+                        : idx === 7
                           ? useCache
                             ? THEME.emerald
                             : THEME.amber
@@ -740,12 +809,14 @@ export function SettingsScreen({
                             ? THEME.amber
                             : idx === 2
                               ? THEME.emerald
-                              : THEME.text
+                              : idx === 3 && !defaultDir
+                                ? THEME.muted
+                                : THEME.text
                     }
                   >
                     {generalValues[idx]}
                   </Text>
-                  {active && idx !== 1 && idx !== 6 && (
+                  {active && idx !== 1 && idx !== 7 && (
                     <Text color={THEME.cyan}>█</Text>
                   )}
                   {idx === 0 && matchedVision && (
@@ -780,19 +851,38 @@ export function SettingsScreen({
           </Text>
           <Box flexDirection="column" marginTop={1}>
             {categories.map((cat, idx) => {
-              const active = idx === catIdx && !addingCat;
+              const active = idx === catIdx && !addingCat && !editingHint;
+              const hint = categoryHints[cat];
               return (
-                <Text
-                  key={cat}
-                  color={active ? THEME.cyan : THEME.text}
-                  bold={active}
-                >
-                  {active ? "▸ " : "  "}
-                  {cat}
-                </Text>
+                <Box key={cat} justifyContent="space-between">
+                  <Text
+                    color={active ? THEME.cyan : THEME.text}
+                    bold={active}
+                  >
+                    {active ? "▸ " : "  "}
+                    {cat}
+                  </Text>
+                  {hint && (
+                    <Text color={THEME.muted}>
+                      {"  "}
+                      {hint.slice(0, 42)}
+                      {hint.length > 42 ? "…" : ""}
+                    </Text>
+                  )}
+                </Box>
               );
             })}
           </Box>
+
+          {editingHint && (
+            <Box marginTop={1}>
+              <Text color={THEME.amber} bold>
+                Hint for {categories[catIdx]}:{" "}
+              </Text>
+              <Text color={THEME.text}>{hintInput}</Text>
+              <Text color={THEME.cyan}>█</Text>
+            </Box>
+          )}
 
           {addingCat && (
             <Box marginTop={1}>
@@ -806,9 +896,9 @@ export function SettingsScreen({
 
           <Box marginTop={1}>
             <Text color={THEME.muted}>
-              {addingCat
-                ? "Enter Add • Esc Cancel"
-                : "↑/↓ Move • a Add Category • d Delete • r Reset Defaults • Tab Next Tab • Enter/Ctrl+S Save • Esc Back"}
+              {addingCat || editingHint
+                ? "Enter Save • Ctrl+U Clear • Esc Cancel"
+                : "↑/↓ Move • h Edit Hint • a Add • d Delete • r Reset Defaults • Tab Next Tab • Enter/Ctrl+S Save • Esc Back"}
             </Text>
           </Box>
         </Box>

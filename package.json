@@ -4,6 +4,7 @@
   "description": "Quaestor — Ink TUI & CLI for batch-converting receipt/table photos into inbox.csv for Excel Power Query, with instant manual entry",
   "type": "module",
   "bin": {
+    "qtr": "./dist/cli.js",
     "quaestor": "./dist/cli.js"
   },
   "engines": {

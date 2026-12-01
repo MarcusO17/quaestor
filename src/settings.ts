@@ -108,12 +108,15 @@ export interface UserSettings {
   enableRefine: boolean;
   /** Pass 2 Text-only refine/enrich model (e.g. Qwen3.5 4B Q4_K_M). */
   refineModel: string;
+  /** Default folder used for scanning & Windows Explorer dialogs. */
+  defaultDir: string;
   port: number;
   serverBin: string;
   outputCsv: string;
   cachePath: string;
   useCache: boolean;
   categories: string[];
+  categoryHints: Record<string, string>;
   columns: ColumnSpec[];
   promptProfile: PromptProfileId;
   personalRules: string[];
@@ -125,12 +128,14 @@ export function defaultSettings(): UserSettings {
     model: DEFAULT_MODEL,
     enableRefine: true,
     refineModel: DEFAULT_REFINE_MODEL,
+    defaultDir: "",
     port: DEFAULT_PORT,
     serverBin: resolveDefaultBinary(),
     outputCsv: DEFAULT_CSV_PATH,
     cachePath: DEFAULT_CACHE_PATH,
     useCache: true,
     categories: [...DEFAULT_CATEGORIES],
+    categoryHints: {},
     columns: DEFAULT_COLUMNS.map((c) => ({ ...c })),
     promptProfile: "auto",
     personalRules: ["Default currency is MYR (strip RM prefix)."],
@@ -191,6 +196,15 @@ export function loadSettings(
           .map((c) => c.trim())
       : defaults.categories;
 
+    const categoryHints: Record<string, string> = {};
+    if (raw.categoryHints && typeof raw.categoryHints === "object") {
+      for (const [k, v] of Object.entries(raw.categoryHints)) {
+        if (typeof v === "string" && v.trim()) {
+          categoryHints[k.trim()] = v.trim();
+        }
+      }
+    }
+
     const columns = sanitizeColumns(raw.columns) ?? defaults.columns;
     const validProfiles = new Set<string>(PROMPT_PROFILES.map((p) => p.id));
     const promptProfile: PromptProfileId =
@@ -227,6 +241,8 @@ export function loadSettings(
           : defaults.model,
       enableRefine,
       refineModel: parsedRefineModel,
+      defaultDir:
+        typeof raw.defaultDir === "string" ? raw.defaultDir.trim() : defaults.defaultDir,
       port:
         typeof raw.port === "number" &&
         Number.isInteger(raw.port) &&
@@ -249,6 +265,7 @@ export function loadSettings(
       useCache:
         typeof raw.useCache === "boolean" ? raw.useCache : defaults.useCache,
       categories: categories.length > 0 ? categories : defaults.categories,
+      categoryHints,
       columns,
       promptProfile,
       personalRules,

@@ -20,7 +20,7 @@ program
   )
   .version("0.1.0")
   .argument("[target]", "Target folder or image file (skips Home straight to Picker)")
-  .option("--dir <path>", "Directory to scan for photos", ".")
+  .option("--dir <path>", "Directory to scan for photos")
   .option("-o, --output <path>", "Output CSV file path")
   .option("--cache <path>", "Checkpoint cache path")
   .option("--port <number>", "Port for on-demand llama-server")
@@ -31,7 +31,11 @@ program
   .option("--fresh", "Ignore checkpoint cache and re-run OCR", false)
   .action((target: string | undefined, opts) => {
     const settings = mergeCliSettings(savedSettings, opts);
-    const { resolvedDir, preselectFile } = resolveTarget(target, opts.dir);
+    const fallbackDir =
+      typeof opts.dir === "string" && opts.dir.trim()
+        ? opts.dir
+        : settings.defaultDir || ".";
+    const { resolvedDir, preselectFile } = resolveTarget(target, fallbackDir);
 
     render(
       <App
@@ -53,7 +57,11 @@ program
     const opts = program.opts();
     const settings = mergeCliSettings(savedSettings, opts);
 
-    const targets = inputs.length > 0 ? inputs : [opts.dir];
+    const fallbackDir =
+      typeof opts.dir === "string" && opts.dir.trim()
+        ? opts.dir
+        : settings.defaultDir || ".";
+    const targets = inputs.length > 0 ? inputs : [fallbackDir];
     const files = collectInputImages(targets);
     if (files.length === 0) {
       console.error("No supported image files found.");
@@ -88,9 +96,11 @@ program
       {
         files,
         cachePath: settings.cachePath,
+        outputCsv: settings.outputCsv,
         useCache: settings.useCache,
         columns: settings.columns,
         categories: settings.categories,
+        categoryHints: settings.categoryHints,
         enableRefine: settings.enableRefine,
         refineModel: settings.refineModel,
         promptProfile: settings.promptProfile,
@@ -171,24 +181,28 @@ program
   .command("add")
   .description("Instant manual entry (never spawns llama-server)")
   .option("-d, --date <YYYY-MM-DD>", "Transaction date (defaults to today)")
-  .option("-m, --merchant <name>", "Merchant or payee name")
+  .option("-t, --type <type>", "Transaction type (Expenses, Income, Savings)", "Expenses")
+  .option("-m, --merchant <text>", "Details / Merchant - Inferred Description")
+  .option("--details <text>", "Details / Merchant - Inferred Description")
   .option("-c, --category <name>", "Expense category")
   .option("-a, --amount <number>", "Plain decimal amount")
   .action((cmdOpts) => {
     const opts = program.opts();
     const settings = mergeCliSettings(savedSettings, opts);
+    const detailsText = cmdOpts.details ?? cmdOpts.merchant;
 
-    if (cmdOpts.merchant && cmdOpts.category && cmdOpts.amount) {
+    if (detailsText && cmdOpts.category && cmdOpts.amount) {
       try {
         const row = newManualRow(
           cmdOpts.date ?? todayIso(),
-          cmdOpts.merchant,
+          detailsText,
           cmdOpts.category,
           cmdOpts.amount,
+          cmdOpts.type,
         );
         exporter.appendRows(settings.outputCsv, [row], settings.columns);
         console.log(
-          `Appended manual entry: ${row.date} | ${row.merchant} | ${row.category} | ${Number(row.amount).toFixed(2)} -> ${settings.outputCsv}`,
+          `Appended manual entry: ${row.date} | ${row.type} | ${row.category} | ${Number(row.amount).toFixed(2)} | ${row.details} -> ${settings.outputCsv}`,
         );
       } catch (err) {
         console.error(
@@ -199,15 +213,21 @@ program
       return;
     }
 
+    const fallbackDir =
+      typeof opts.dir === "string" && opts.dir.trim()
+        ? opts.dir
+        : settings.defaultDir || ".";
+
     render(
       <App
         config={{
-          dir: opts.dir,
+          dir: fallbackDir,
           settings,
           startScreen: "insert",
           prefillInsert: {
             date: cmdOpts.date,
-            merchant: cmdOpts.merchant,
+            type: cmdOpts.type,
+            details: detailsText,
             category: cmdOpts.category,
             amount: cmdOpts.amount,
           },

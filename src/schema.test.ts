@@ -30,17 +30,19 @@ test("normalizes extracted rows", () => {
   const row = toBudgetRow(
     {
       date: " 2026-11-30 ",
-      merchant: "  Trader\nJoe's ",
+      type: "Expenses",
       category: " Groceries ",
       amount: 42.199,
+      details: "  Trader\nJoe's - Groceries ",
     },
     "receipt_01.jpg",
   );
   assert.deepEqual(row, {
     date: "2026-11-30",
-    merchant: "Trader Joe's",
+    type: "Expenses",
     category: "Groceries",
     amount: 42.2,
+    details: "Trader Joe's - Groceries",
     source_file: "receipt_01.jpg",
   });
 });
@@ -51,7 +53,7 @@ test("parses completion JSON wrapped in markdown code fences", () => {
       {
         message: {
           content:
-            '```json\n{"rows":[{"date":"","merchant":"Blue Bottle","category":"Food","amount":6.75}]}\n```',
+            '```json\n{"rows":[{"date":"","type":"Expenses","category":"Food","amount":6.75,"details":"Blue Bottle - Coffee"}]}\n```',
         },
       },
     ],
@@ -59,9 +61,10 @@ test("parses completion JSON wrapped in markdown code fences", () => {
   const rows = parseCompletionBody(body, "coffee.jpg");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].date, "");
-  assert.equal(rows[0].merchant, "Blue Bottle");
+  assert.equal(rows[0].type, "Expenses");
   assert.equal(rows[0].category, "Food");
   assert.equal(rows[0].amount, 6.75);
+  assert.equal(rows[0].details, "Blue Bottle - Coffee");
 });
 
 test("dynamic columns, categories, and personal rules alter prompt and JSON schema", () => {
@@ -92,11 +95,34 @@ test("dynamic columns, categories, and personal rules alter prompt and JSON sche
       rows: { items: { properties: Record<string, any>; required: string[] } };
     };
   };
-  assert.deepEqual(
+  assert.equal(
     schema.properties.rows.items.properties.category.enum,
     customCategories,
   );
   assert.ok(schema.properties.rows.items.required.includes("fund"));
+
+  // Verify LLM generation order puts details before type and category
+  const keysOrder = Object.keys(schema.properties.rows.items.properties);
+  assert.ok(keysOrder.indexOf("details") < keysOrder.indexOf("type"));
+  assert.ok(keysOrder.indexOf("type") < keysOrder.indexOf("category"));
+
+  // Verify category hints and explicit Type rules appear in prompt
+  const hintedPrompt = buildExtractionPrompt(customColumns, customCategories, {
+    profile: "bank_account",
+    inputMode: "text",
+    categoryHints: { Coffee: "cafes, espresso, kopitiam" },
+    examples: [
+      {
+        details: "Blue Bottle - Latte",
+        amount: 14.5,
+        type: "Expenses",
+        category: "Coffee",
+      },
+    ],
+  });
+  assert.match(hintedPrompt, /Coffee: cafes, espresso, kopitiam/);
+  assert.match(hintedPrompt, /Debit\/Withdrawal\/QR\/FPX spend -> `Expenses`/);
+  assert.match(hintedPrompt, /Blue Bottle - Latte/);
 
   assert.equal(buildPass1OcrPrompt({ paddlePrefix: true }), "OCR:");
   assert.match(buildPass1OcrPrompt(), /Transcribe ALL visible text/i);
@@ -110,14 +136,26 @@ test("dynamic columns, categories, and personal rules alter prompt and JSON sche
 
 test("coerces bad dates gracefully instead of failing extraction", () => {
   const rowBad = toBudgetRow(
-    { date: "1611-20-20", merchant: "Shop", category: "Food", amount: 12.5 },
+    {
+      date: "1611-20-20",
+      type: "Expenses",
+      category: "Food",
+      amount: 12.5,
+      details: "Shop - Snack",
+    },
     "stmt.pdf",
   );
   assert.equal(rowBad.date, "");
   assert.equal(rowBad.amount, 12.5);
 
   const rowDmy = toBudgetRow(
-    { date: "16/11/2026", merchant: "Shop", category: "Food", amount: 12.5 },
+    {
+      date: "16/11/2026",
+      type: "Expenses",
+      category: "Food",
+      amount: 12.5,
+      details: "Shop - Snack",
+    },
     "stmt.pdf",
   );
   assert.equal(rowDmy.date, "2026-11-16");
@@ -138,23 +176,26 @@ test("filters out statement balance boilerplate and keeps _raw_ocr for reference
               {
                 raw_ocr: "YOUR PREVIOUS BALANCE",
                 date: "",
-                merchant: "YOUR PREVIOUS BALANCE",
+                type: "Expenses",
                 category: "Bills",
                 amount: 185.66,
+                details: "YOUR PREVIOUS BALANCE",
               },
               {
                 raw_ocr: "SHELL-RADZI SAN BAYAN LEPAS",
                 date: "2026-10-18",
-                merchant: "Shell Petrol",
+                type: "Expenses",
                 category: "Transport",
                 amount: 41.41,
+                details: "Shell Petrol - Fuel",
               },
               {
                 raw_ocr: "YOUR NEW BALANCE",
                 date: "",
-                merchant: "YOUR NEW BALANCE",
+                type: "Expenses",
                 category: "Bills",
                 amount: 877.13,
+                details: "YOUR NEW BALANCE",
               },
             ],
           }),
@@ -171,6 +212,6 @@ test("filters out statement balance boilerplate and keeps _raw_ocr for reference
     "statement",
   );
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].merchant, "Shell Petrol");
+  assert.equal(rows[0].details, "Shell Petrol - Fuel");
   assert.equal(rows[0]._raw_ocr, "SHELL-RADZI SAN BAYAN LEPAS");
 });

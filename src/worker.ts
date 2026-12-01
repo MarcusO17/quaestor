@@ -63,6 +63,7 @@ export type WorkerEvent =
 export interface BatchJob {
   files: string[];
   cachePath: string;
+  outputCsv?: string;
   useCache: boolean;
   serverConfig: ServerConfig;
   /** Whether to run Pass 2 Refine/Enrich during the batch. */
@@ -71,6 +72,7 @@ export interface BatchJob {
   refineModel?: string;
   columns?: ColumnSpec[];
   categories?: string[];
+  categoryHints?: Record<string, string>;
   promptProfile?: PromptProfileId;
   personalRules?: string[];
   customPromptNote?: string;
@@ -80,10 +82,12 @@ export interface BatchJob {
 
 export interface RefineJob {
   rows: BudgetRow[];
+  outputCsv?: string;
   serverConfig: ServerConfig;
   refineModel: string;
   columns?: ColumnSpec[];
   categories?: string[];
+  categoryHints?: Record<string, string>;
   personalRules?: string[];
 }
 
@@ -181,6 +185,10 @@ export async function runBatch(
   const clientOpts = {
     columns: job.columns ?? DEFAULT_COLUMNS,
     categories: job.categories ?? DEFAULT_CATEGORIES,
+    categoryHints: job.categoryHints,
+    examplesProvider: job.outputCsv
+      ? (rawText: string) => exporter.loadCsvExamples(job.outputCsv!, rawText, 8)
+      : undefined,
     promptProfile: job.promptProfile,
     personalRules: job.personalRules,
     customPromptNote: job.customPromptNote,
@@ -640,6 +648,10 @@ export async function runRefineRows(
     const client = new LlmClient(server.baseUrl, job.refineModel, {
       columns: job.columns ?? DEFAULT_COLUMNS,
       categories: job.categories ?? DEFAULT_CATEGORIES,
+      categoryHints: job.categoryHints,
+      examplesProvider: job.outputCsv
+        ? (rawText: string) => exporter.loadCsvExamples(job.outputCsv!, rawText, 8)
+        : undefined,
       personalRules: job.personalRules,
     });
 

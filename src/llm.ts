@@ -10,6 +10,7 @@ import {
   DEFAULT_CATEGORIES,
   DEFAULT_COLUMNS,
   type DocumentKind,
+  type FewShotExample,
   isStatementNoiseRow,
   type PromptProfileId,
   resolvePromptProfile,
@@ -34,6 +35,8 @@ export type LlmProgress =
 export interface LlmClientOptions {
   columns?: ColumnSpec[];
   categories?: string[];
+  categoryHints?: Record<string, string>;
+  examplesProvider?: (rawText: string) => FewShotExample[];
   promptProfile?: PromptProfileId;
   personalRules?: string[];
   customPromptNote?: string;
@@ -142,6 +145,8 @@ export class LlmClient {
   private readonly model: string;
   private readonly columns: ColumnSpec[];
   private readonly categories: string[];
+  private readonly categoryHints: Record<string, string>;
+  private readonly examplesProvider?: (rawText: string) => FewShotExample[];
   private readonly promptProfile: PromptProfileId;
   private readonly personalRules: string[];
   private readonly customPromptNote: string;
@@ -151,6 +156,8 @@ export class LlmClient {
     this.model = model;
     this.columns = options.columns ?? DEFAULT_COLUMNS;
     this.categories = options.categories ?? DEFAULT_CATEGORIES;
+    this.categoryHints = options.categoryHints ?? {};
+    this.examplesProvider = options.examplesProvider;
     this.promptProfile = options.promptProfile ?? "auto";
     this.personalRules = options.personalRules ?? [];
     this.customPromptNote = options.customPromptNote ?? "";
@@ -218,10 +225,13 @@ export class LlmClient {
         ? "statement"
         : "receipt";
 
+    const examples = this.examplesProvider?.(rawText) ?? [];
     const promptText = buildExtractionPrompt(this.columns, this.categories, {
       profile,
       inputMode: "text",
       personalRules: this.personalRules,
+      categoryHints: this.categoryHints,
+      examples,
       customNote: this.customPromptNote,
     });
     const schema = buildJsonSchema(this.columns, this.categories);
@@ -291,11 +301,14 @@ export class LlmClient {
         ? "statement"
         : "receipt";
 
+    const examples = this.examplesProvider?.("") ?? [];
     const promptText = buildExtractionPrompt(this.columns, this.categories, {
       paddlePrefix: this.model.toLowerCase().includes("paddleocr"),
       profile,
       inputMode: "image",
       personalRules: this.personalRules,
+      categoryHints: this.categoryHints,
+      examples,
       customNote: this.customPromptNote,
     });
     const schema = buildJsonSchema(this.columns, this.categories);
@@ -361,10 +374,16 @@ export class LlmClient {
     signal?: AbortSignal,
     onProgress?: (update: LlmProgress) => void,
   ): Promise<{ rows: BudgetRow[]; tokens: number }> {
+    const examples =
+      this.examplesProvider?.(
+        rows.map((r) => String(r._raw_ocr ?? r.details ?? "")).join(" "),
+      ) ?? [];
     const promptText = buildRefineRowsPrompt(
       this.columns,
       this.categories,
       this.personalRules,
+      this.categoryHints,
+      examples,
     );
     const schema = buildJsonSchema(this.columns, this.categories);
 

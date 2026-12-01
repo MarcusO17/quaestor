@@ -4,7 +4,12 @@ import { Box, Text, useApp, useInput } from "ink";
 import { openImageViewer, pickFolderDialog, pickImagesDialog } from "../dialog.js";
 import * as exporter from "../exporter.js";
 import { isPdfFile } from "../pdf.js";
-import { activeColumns, type BudgetRow, PROMPT_PROFILES } from "../schema.js";
+import {
+  activeColumns,
+  type BudgetRow,
+  PROMPT_PROFILES,
+  TRANSACTION_TYPES,
+} from "../schema.js";
 import type { ServerConfig } from "../server.js";
 import { saveSettings, type UserSettings } from "../settings.js";
 import {
@@ -236,12 +241,14 @@ export function App({ config }: { config: AppConfig }) {
       {
         files: selected,
         cachePath: settings.cachePath,
+        outputCsv: settings.outputCsv,
         useCache: settings.useCache,
         serverConfig: toServerConfig(settings),
         enableRefine: settings.enableRefine,
         refineModel: settings.refineModel,
         columns: settings.columns,
         categories: settings.categories,
+        categoryHints: settings.categoryHints,
         promptProfile: settings.promptProfile,
         personalRules: settings.personalRules,
         customPromptNote: settings.customPromptNote,
@@ -380,10 +387,12 @@ export function App({ config }: { config: AppConfig }) {
     void runRefineRows(
       {
         rows: inputRows,
+        outputCsv: settings.outputCsv,
         serverConfig: toServerConfig(settings),
         refineModel: settings.refineModel,
         columns: settings.columns,
         categories: settings.categories,
+        categoryHints: settings.categoryHints,
         personalRules: settings.personalRules,
       },
       (ev: WorkerEvent) => {
@@ -736,6 +745,44 @@ export function App({ config }: { config: AppConfig }) {
           }
         } else if (input === "r") {
           startRefineReviewRows();
+        } else if (input === "c") {
+          const currentRow = rows[reviewIdx];
+          if (currentRow && settings.categories.length > 0) {
+            const cur = String(currentRow.category ?? "").toLowerCase();
+            const cIdx = settings.categories.findIndex(
+              (c) => c.toLowerCase() === cur,
+            );
+            const nextCat =
+              settings.categories[(cIdx + 1) % settings.categories.length];
+            setRows((prev) =>
+              prev.map((r, i) =>
+                i === reviewIdx ? { ...r, category: nextCat } : r,
+              ),
+            );
+            setNotice({
+              kind: "info",
+              text: `Row #${reviewIdx + 1} category → ${nextCat}`,
+            });
+          }
+        } else if (input === "t") {
+          const currentRow = rows[reviewIdx];
+          if (currentRow) {
+            const cur = String(currentRow.type ?? "").toLowerCase();
+            const tIdx = TRANSACTION_TYPES.findIndex(
+              (t) => t.toLowerCase() === cur,
+            );
+            const nextType =
+              TRANSACTION_TYPES[(tIdx + 1) % TRANSACTION_TYPES.length];
+            setRows((prev) =>
+              prev.map((r, i) =>
+                i === reviewIdx ? { ...r, type: nextType } : r,
+              ),
+            );
+            setNotice({
+              kind: "info",
+              text: `Row #${reviewIdx + 1} type → ${nextType}`,
+            });
+          }
         } else if (input === "i") {
           setScreen({ name: "insert", returnTo: "review" });
         } else if (input === "e") {
@@ -878,6 +925,9 @@ export function App({ config }: { config: AppConfig }) {
                 // Non-fatal
               }
               setSettings(next);
+              if (next.defaultDir) {
+                setDir(next.defaultDir);
+              }
               setNotice({
                 kind: "success",
                 text: `Saved settings (Pass 2: ${path.basename(next.refineModel)}).`,
@@ -1026,7 +1076,14 @@ export function App({ config }: { config: AppConfig }) {
                     .map((col) => {
                       if (col.type === "number") return col.label.padStart(8);
                       if (col.type === "date") return col.label.padEnd(10);
-                      const width = col.key === "merchant" ? 22 : 14;
+                      const width =
+                        col.key === "details" || col.key === "merchant"
+                          ? 28
+                          : col.type === "category"
+                            ? 22
+                            : col.key === "type"
+                              ? 9
+                              : 14;
                       return col.label.slice(0, width).padEnd(width);
                     })
                     .join(" │ ")}{" "}
@@ -1038,7 +1095,14 @@ export function App({ config }: { config: AppConfig }) {
                     .map((col) => {
                       if (col.type === "number") return "────────";
                       if (col.type === "date") return "──────────";
-                      const width = col.key === "merchant" ? 22 : 14;
+                      const width =
+                        col.key === "details" || col.key === "merchant"
+                          ? 28
+                          : col.type === "category"
+                            ? 22
+                            : col.key === "type"
+                              ? 9
+                              : 14;
                       return "─".repeat(width);
                     })
                     .join("─┼─")}
@@ -1057,7 +1121,14 @@ export function App({ config }: { config: AppConfig }) {
                     if (col.type === "date") {
                       return String(val || "----").padEnd(10);
                     }
-                    const width = col.key === "merchant" ? 22 : 14;
+                    const width =
+                      col.key === "details" || col.key === "merchant"
+                        ? 28
+                        : col.type === "category"
+                          ? 22
+                          : col.key === "type"
+                            ? 9
+                            : 14;
                     return String(val ?? "").slice(0, width).padEnd(width);
                   });
                   return (
@@ -1235,7 +1306,7 @@ export function App({ config }: { config: AppConfig }) {
         )}
         {screen.name === "review" && (
           <Text color={THEME.muted}>
-            ↑/↓ Move • r Refine/Enrich • v View • Enter Edit • d Delete • e Export CSV • l Log • i Manual • Esc Back • q Quit
+            ↑/↓ Move • c Category • t Type • r Refine • v View • Enter Edit • d Del • e Export • Esc Back
           </Text>
         )}
       </Box>

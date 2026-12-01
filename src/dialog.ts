@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -50,17 +51,36 @@ function psSingleQuote(value: string): string {
 }
 
 function resolveInitialDir(initialDir?: string): string {
+  const cwd = path.resolve(process.cwd());
   if (initialDir) {
     const abs = path.resolve(initialDir);
     try {
-      if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
+      if (abs !== cwd && fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
         return abs;
       }
     } catch {
-      // Fallback to cwd
+      // Fallback to regular user folder
     }
   }
-  return process.cwd();
+
+  const home = os.homedir();
+  const regularDirs = [
+    path.join(home, "Downloads"),
+    path.join(home, "Pictures"),
+    path.join(home, "Documents"),
+    home,
+  ];
+  for (const candidate of regularDirs) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // Try next
+    }
+  }
+
+  return cwd;
 }
 
 /**
@@ -100,7 +120,9 @@ export async function pickImagesDialog(initialDir?: string): Promise<string[]> {
 }
 
 /**
- * Opens the native Windows Explorer folder picker.
+ * Opens the modern Windows Explorer dialog to pick a folder.
+ * Uses `OpenFileDialog` in folder-selection mode so it shows the full Windows Explorer
+ * UI (address bar, Quick Access, search) instead of the legacy tree-only dialog.
  * Returns the selected folder path, or `null` if cancelled.
  */
 export async function pickFolderDialog(
@@ -116,14 +138,19 @@ export async function pickFolderDialog(
     "Add-Type -AssemblyName System.Windows.Forms",
     "$owner = New-Object System.Windows.Forms.Form",
     "$owner.TopMost = $true",
-    "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
-    "$dialog.Description = 'Select folder containing receipt or table photos'",
-    `$dialog.SelectedPath = ${startDir}`,
-    "$dialog.ShowNewFolderButton = $false",
+    "$dialog = New-Object System.Windows.Forms.OpenFileDialog",
+    "$dialog.Title = 'Select folder containing receipt photos or PDFs'",
+    "$dialog.Filter = 'Folders|*.none'",
+    "$dialog.ValidateNames = $false",
+    "$dialog.CheckFileExists = $false",
+    "$dialog.CheckPathExists = $true",
+    "$dialog.FileName = 'Folder Selection.'",
+    `$dialog.InitialDirectory = ${startDir}`,
     "$result = $dialog.ShowDialog($owner)",
     "$owner.Dispose()",
-    "if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $dialog.SelectedPath) {",
-    "  ConvertTo-Json -InputObject $dialog.SelectedPath -Compress",
+    "if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $dialog.FileName) {",
+    "  $folder = [System.IO.Path]::GetDirectoryName($dialog.FileName)",
+    "  if ($folder) { ConvertTo-Json -InputObject $folder -Compress }",
     "}",
   ].join("; ");
 

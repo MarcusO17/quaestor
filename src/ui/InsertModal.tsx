@@ -8,6 +8,7 @@ import {
   DEFAULT_CATEGORIES,
   DEFAULT_COLUMNS,
   todayIso,
+  TRANSACTION_TYPES,
   validateRowInputs,
 } from "../schema.js";
 import { THEME } from "./theme.js";
@@ -37,6 +38,8 @@ function placeholderFor(col: ColumnSpec): string {
     case "category":
       return "←/→ to cycle";
     default:
+      if (col.key === "type") return "Expenses / Income / Savings (←/→)";
+      if (col.key === "details") return "e.g. Shell Petrol - Fuel";
       return `enter ${col.label.toLowerCase()}`;
   }
 }
@@ -64,6 +67,8 @@ export function InsertModal({
         init[col.key] = prefill[col.key] ?? "";
       } else if (col.type === "date" && mode === "manual") {
         init[col.key] = todayIso();
+      } else if (col.key === "type" && mode === "manual") {
+        init[col.key] = "Expenses";
       } else {
         init[col.key] = "";
       }
@@ -162,6 +167,22 @@ export function InsertModal({
       return;
     }
 
+    if (
+      currentField?.key === "type" &&
+      (key.leftArrow || key.rightArrow)
+    ) {
+      const current = (values.type ?? "").trim().toLowerCase();
+      const idx = TRANSACTION_TYPES.findIndex((t) => t.toLowerCase() === current);
+      const nextIdx =
+        idx === -1
+          ? 0
+          : (idx + (key.rightArrow ? 1 : -1) + TRANSACTION_TYPES.length) %
+            TRANSACTION_TYPES.length;
+      setValues((prev) => ({ ...prev, type: TRANSACTION_TYPES[nextIdx] }));
+      setError(null);
+      return;
+    }
+
     if (key.ctrl && input === "o" && onViewPhoto) {
       onViewPhoto();
       return;
@@ -240,7 +261,8 @@ export function InsertModal({
         {fields.map((field, idx) => {
           const isActive = idx === activeIdx;
           const val = values[field.key] ?? "";
-          const suffix = field.type === "category" ? " (←/→)" : "";
+          const suffix =
+            field.type === "category" || field.key === "type" ? " (←/→)" : "";
           return (
             <Box key={field.key} flexDirection="row">
               <Box width={22}>
